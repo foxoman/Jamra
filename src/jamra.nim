@@ -18,7 +18,7 @@ import jamra/[model, hnhtml, store, repo, account, preview, article, watch, lang
 
 const
   AppName = "Jamra"
-  AppVersion = "0.8.0"
+  AppVersion = "0.8.1"
 
 # ---- what the app keeps ---------------------------------------------------------------------------
 
@@ -113,6 +113,9 @@ var
   focusRead = false
   rowTexts: Table[int, RowText]
   themeKey = ""
+  themeWindow, themeText: Color
+  listW = 0                    # (the story list's width beside a page, design pixels; 0: not set yet)
+  listGrab = 0
   undoWork: proc () {.closure.}
   menuRow = 0                  # (the reply its menu is open for)
   # the search form
@@ -264,7 +267,9 @@ proc applyTheme() =
     if lang == "ar": setUiLanguage("ar", Arabic) else: setUiLanguage("")
     inc version
     ui.redraw = true
-  if key == themeKey: return
+  # (the colors are Jamra's own: if anything put others in their place -- the system's light
+  # ones came back as a web page opened -- they are set again)
+  if key == themeKey and ui.theme.window == themeWindow and ui.theme.text == themeText: return
   themeKey = key
   let acc = hexColor(p.accentHex)
   var sc = if dark: SchemeColors(accent: acc, paper: color(0x1E, 0x1D, 0x1C), ink: color(0xF3, 0xF0, 0xEB), dark: true)
@@ -272,6 +277,8 @@ proc applyTheme() =
   if p.appearance == 3: sc.paper = back
   elif dark and p.trueBlack: sc.paper = color(0, 0, 0)
   ui.theme = schemeOf(sc)
+  themeWindow = ui.theme.window
+  themeText = ui.theme.text
   inc themeAt
   ui.redraw = true
 
@@ -1188,8 +1195,9 @@ proc storyRow(it: Item; chosen: bool) =
         row([-1, 0, 0, 0]):
           label(t.left, 0.85, color = secondaryText())
           counts()
-      space(dp(2))
+      space(dp(6))
       separator()
+      space(dp(4))
   if not read:
     let lh = lineHeight(style(bold = true, size = (if compact: 1.0 else: 1.12)))
     disc(float(x0 + dp(5)), float(titleY) + lh / 2, float(dp(4)), accentColor())
@@ -1261,6 +1269,7 @@ proc listHeader(d: Dest; showTools: bool) =
       focusFirstText()
     if searchBox(findBox, "Find in " & DestNames[d]): inc version
   busyBar(L.feed.refreshing, name = "Refreshing")
+  space(dp(6))
 
 proc storyList(d: Dest; showTools: bool; wide = false) =
   ## A list of stories: a public feed, a library collection, the search's results.
@@ -1758,6 +1767,7 @@ proc storyHead() =
       if it.parent > 0 and button("Parent", nfLevelUp): openItem(it.parent)
     body(it.id)
   else:
+    space(dp(8))
     label(sourceText(it), 0.9, bold = true, color = flatInk())
     label((if it.title.len > 0: it.title else: "(no title)"), 1.5, bold = true)
     row:
@@ -1805,7 +1815,9 @@ proc storyHead() =
               row([-1, 0]):
                 meterBar(o.score / total)
                 label($o.score & " · " & $(o.score * 100 div total) & "%", 0.85, color = secondaryText())
+  space(dp(6))
   separator()
+  space(dp(6))
   if it.kind != ikJob:
     row:
       label(r.counts, 1.1, bold = true)
@@ -1878,7 +1890,7 @@ proc replyRow(cr: CRow; at: int) =
         space(0)
         col: bubble()
     else: bubble()
-    space(dp(4))
+    space(dp(10))
   # the lines: those that pass by to a reply further down, and this reply's own, into its bubble
   let y1 = layoutY()
   let ink = mixColor(ui.theme.window, ui.theme.text, 0.2)
@@ -2576,16 +2588,33 @@ proc saveNow(wait: bool) =
       true)
 
 proc panes(tools: bool) =
-  ## The list and the page beside it, the bar between them dragged to share the room.
-  if splitPos == 0: splitPos = dp(min(st.prefs.listWidth, (if shape() == shRail: 300 else: 350)))
-  splitPos = clamp(splitPos, dp(240), max(dp(260), layoutWidth() - dp(380)))
-  split(splitPos, -1):
-    listPage(tools)
-  do:
-    detailPage(false)
-  let w = splitPos * 100 div max(1, dp(100))
-  if not ui.mouseDown and abs(w - st.prefs.listWidth) > 2 and not draftOn:
-    st.prefs.listWidth = clamp(w, 240, 620)
+  ## The list and the page beside it. What parts them is the window's own color with a small
+  ## grip in its middle: dragged, it shares the room (the grip lights up under the pointer).
+  if listW == 0: listW = min(st.prefs.listWidth, (if shape() == shRail: 300 else: 350))
+  let room = layoutWidth() * 100 div max(1, dp(100))
+  listW = clamp(listW, 240, max(260, room - 400))
+  row([listW, 18, -1]):
+    col: listPage(tools)
+    col:
+      let r = place(dp(18), max(dp(40), remainingH()))
+      let h = interact(idOf("splitter"), r, focusable = false, drags = true)
+      accessNode(arSlider, "The list's width", $listW)
+      if h.dragging:
+        let moved = (h.x - h.startX) * 100 div max(1, dp(100))
+        listW = clamp(listGrab + (if ui.rtl: -moved else: moved), 240, max(260, room - 400))
+        ui.redraw = true
+      else: listGrab = listW
+      if h.hover or h.dragging: ui.cursor = curSizeWE
+      # the grip: a short rounded bar, three dots in it when it is held
+      let live = h.hover or h.dragging
+      let (cx, cy) = (r.x + r.w div 2, r.y + r.h div 2)
+      let gw = dp(if live: 6 else: 4)
+      let gh = dp(if h.dragging: 56 else: 40)
+      roundRect(rect(cx - gw div 2, cy - gh div 2, gw, gh), float(gw) / 2,
+                (if live: accentColor() else: mixColor(ui.theme.window, ui.theme.text, 0.20)))
+    col: detailPage(false)
+  if not ui.mouseDown and abs(listW - st.prefs.listWidth) > 2 and not draftOn:
+    st.prefs.listWidth = listW
     touchState()
 
 proc edgeBack() =
@@ -2789,6 +2818,7 @@ proc start() =
 
 onBackgroundCheck(backgroundCheck)        # (a process started for a check runs only this far)
 setLook(lookHarmony)
+systemColors = false                       # (light, dark and the accent are Jamra's settings, not the kit's)
 autoFocus = false
 start()
 scheduleBackgroundCheck(if st.prefs.notifyNews: 30 else: 0)
