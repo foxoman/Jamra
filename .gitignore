@@ -9,3 +9,5 @@ shots/
 *.db-shm
 tests/tcore
 tests/taccount
+jamra-symbols/
+*.aab

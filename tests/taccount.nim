@@ -48,6 +48,19 @@ proc site(meth, url: string; headers: seq[(string, string)]; body: string): WebR
       doAssert field(body, "hmac") in ["h&1", "h2"], body
       return WebReply(status: 302, headers: @[("location", "item?id=101")])
     if path.startsWith("vote?id=101&how=up&auth=tok9"): return WebReply(status: 302, headers: @[("location", "item?id=101")])
+    if path == "edit?id=555":
+      return WebReply(status: 200, body: "<form method=post action=xedit><input type=hidden name=id value=555>" &
+                      "<input type=hidden name=hmac value=e1><textarea name=text>old</textarea></form>")
+    if path == "xedit": return WebReply(status: 302, headers: @[("location", "item?id=555")])
+    if path == "delete-confirm?id=555":
+      return WebReply(status: 200, body: "<form method=post action=xdelete><input type=hidden name=id value=555>" &
+                      "<input type=hidden name=hmac value=d1><input type=submit name=d value=Yes>" &
+                      "<input type=submit name=d value=No></form>")
+    if path == "xdelete":
+      doAssert field(body, "d") == "Yes" and field(body, "hmac") == "d1"
+      return WebReply(status: 302, headers: @[("location", "news")])
+    if path == "favorites?id=wren":
+      return WebReply(status: 200, body: "<tr class='athing submission' id='101'><td></td></tr><tr class=\"athing\" id=\"105\">")
     if path == "submit":
       return WebReply(status: 200, body: "<form method=\"post\" action=\"/r\"><input type=\"hidden\" name=\"fnid\" value=\"f77\">" &
                       "<input type=\"hidden\" name=\"fnop\" value=\"submit-page\"><input type=\"text\" name=\"title\" value=\"\">" &
@@ -75,6 +88,9 @@ doAssert "no vote" in upvote(s, 300)
 doAssert submit(s, "A title", "https://example.com/a", "") == "" and "title=A+title" in sent[^1]
 doAssert submit(s, "", "https://example.com/a", "") != ""
 doAssert submit(s, "A title", "ftp://x", "") != "" and submit(s, "A title", "", "") != ""
+doAssert editComment(s, 555, "new words") == "" and "text=new+words" in sent[^1] and "hmac=e1" in sent[^1]
+doAssert deleteComment(s, 555) == ""
+doAssert memberList(s, "favorites").ids == @[101, 105]
 # a session that is over, and no session
 let old = Session(user: "wren", cookie: "gone")
 doAssert reply(old, 101, false, "hello").startsWith("Hacker News does not offer") or reply(old, 101, false, "hello") == SignedOut

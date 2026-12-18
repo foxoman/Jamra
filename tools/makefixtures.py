@@ -121,4 +121,11 @@ page("https://slowweb.example/offline", """<html><head><title>Offline first</tit
 <meta property="og:title" content="Offline first: pages that are already there">
 <meta property="og:description" content="Why a page that loads once and stays is worth more than one that is always fresh, and how to build one.">
 <meta property="og:site_name" content="The Slow Web"></head><body></body></html>""")
+paras = ["The keeper of the Saltmarsh light wrote small programs, and then he left them alone. That, more than any cleverness, is why they are still running.",
+  "Boring software is not software without ideas. It is software whose ideas were settled before it was written, so that nothing in it needs to be exciting afterwards.",
+  "He kept a notebook of every change, and most pages are empty. An empty page meant the lamp turned, the log was written, and nobody had to think about either.",
+  "When the relay failed in the ninth winter he replaced the relay, not the program. The program had never claimed to know anything about relays.",
+  "There is a kind of respect in that: for the people who come after, who will have their own winters and would rather not inherit yours."]
+page("https://www.saltmarsh.example/boring-software", "<html><head><title>The lighthouse keeper's guide to boring software</title></head><body><nav><a href='/'>Home</a> <a href='/essays'>Essays</a></nav><article><h1>The lighthouse keeper's guide to boring software</h1>" +
+     "".join("<p>%s</p>" % x for x in paras) + "<blockquote>Boring is a feature you have to defend.</blockquote><h2>What he kept</h2><ul><li>One binary</li><li>One log</li><li>One notebook</li></ul><p>" + paras[0] + "</p><aside>Subscribe to the newsletter</aside></article><footer>Saltmarsh Light</footer></body></html>")
 print("wrote", len(os.listdir(out)), "files to", out)

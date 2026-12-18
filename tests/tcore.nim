@@ -2,7 +2,7 @@
 ## repository on recorded data.  nim c -r tests/tcore.nim
 import std/[os, strutils, tables, sets, json, atomics]
 import retroui/db
-import jamra/[model, hnhtml, store, repo, preview]
+import jamra/[model, hnhtml, store, repo, preview, article, watch]
 
 let fx = currentSourcePath().parentDir / "fixtures"
 let dbPath = getTempDir() / "jamra-test-" & $getCurrentProcessId() & ".db"
@@ -47,7 +47,7 @@ block html:
   for l in links: doAssert not l.startsWith("javascript")
   doAssert "[a cat]" in d.plainText
   let h = toHtml(d.blocks[0 .. 1], HtmlColors(text: "#000000", muted: "#666666", link: "#aa0000",
-                 rule: "#cccccc", mark: "#ffee00", markText: "#000000", codeBack: "#eeeeee"), 15, 150, "TWO")
+                 rule: "#cccccc", mark: "#ffee00", markText: "#000000", codeBack: "#eeeeee", dir: "ltr"), 15, 150, "TWO")
   doAssert "<script" notin h and "background-color:#ffee00" in h
   doAssert parseHtml("<ul><li>a<li>b</ul><ol><li>c</ol>").blocks.len == 3
   doAssert parseHtml("<ol><li>c</ol>").blocks[0].number == 1
@@ -146,6 +146,23 @@ block repository:
   doAssert fetchPreview(dbPath, "https://a.example/cat.png").kind == pvImage
   doAssert not fetchPreview(dbPath, "http://192.168.0.1/admin").ok
   doAssert not fetchPreview(dbPath, "javascript:alert(1)").ok
+  # reader mode
+  let page = "<html><head><title>Boring software</title></head><body><nav><a href='/'>Home</a> <a href='/b'>Blog</a></nav>" &
+             "<article><h1>Boring software</h1>" & "<p>The keeper wrote small programs that stayed put for years and years.</p>".repeat(14) &
+             "<aside>Subscribe!</aside><script>track()</script></article><footer>Copyright</footer></body></html>"
+  let art = fromPage(page, "https://www.saltmarsh.example/boring-software")
+  doAssert art.ok and art.title == "Boring software"
+  let adoc = art.articleDoc
+  doAssert adoc.blocks[0].kind == bkHeading and "Subscribe" notin adoc.plainText and "Home" notin adoc.plainText
+  doAssert "track()" notin adoc.plainText and "Copyright" notin adoc.plainText
+  doAssert not fromPage("<body><div id=app></div></body>", "https://a.example/").ok
+  doAssert not loadArticle(dbPath, "http://10.0.0.2/x").ok
+  # what is followed
+  setFollowed(dbPath, Item(id: 101, title: "Lighthouse", descendants: 2), true)
+  let news = check(dbPath, "wren")
+  doAssert news.len == 1 and news[0].item == 101 and news[0].title == "3 new comments", $news
+  doAssert check(dbPath, "wren").len == 0                     # (told once)
+  setFollowed(dbPath, Item(id: 101), false)
   let dl = downloadThread(dbPath, 101, addr stop)
   doAssert dl.complete and dl.kept == 6
   let d = openStore(dbPath)

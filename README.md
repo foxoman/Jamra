@@ -73,6 +73,25 @@ client does: it posts the web site's own forms (`src/jamra/account.nim`). So:
 - when Hacker News wants a check only its page can show, sign in once in the browser from the same
   network and try again.
 
+### New in 0.8
+
+- **Follow a story** (its More menu) and be told of new comments; **replies to you** are told too --
+  every ten minutes while Jamra is open, every half hour or so while it is closed.
+- **Reader mode**: an article's own words in the reading type (`Reader`, beside `Read article`),
+  kept with a download.
+- **Your activity** (More, signed in): your stories and comments, Favourites, Upvoted; what you
+  voted up from Jamra is marked; **Edit** and **Delete** on your own comments.
+- **In a discussion**: a button to the next comment on the story, a line that shows how far you
+  have read, **Highlight this author**, **Only this author**; a reply tapped twice folds.
+- **Gestures**: from the screen's edge, back; a link's card held, its menu.
+- **Tablet and desktop**: the bar between the list and the discussion is dragged; with nothing
+  open the stories are in two columns.
+- **Reading comfort**: Sans, Serif or Mono; true black; dark between the hours you set.
+- **Arabic interface**, right to left (the fixed words; stories stay as written).
+- **Home screen widget** (Android): the front page's first story.
+- `tools/aab.sh` (Google Play), `.github/workflows/build.yml` (Linux, Windows, macOS, Android),
+  [docs/privacy.md](docs/privacy.md), [store/listing.md](store/listing.md).
+
 ## Keys
 
 `Ctrl+K` search · `J` / `K` next, previous story · `R` refresh · `U` unread only · `M` mark all read · `S` save ·
@@ -123,7 +142,8 @@ is shown, and said to be, when the network fails.
 
 ## Not yet
 
-A build for the web.
+A build for the web; notifications and the widget on systems other than Android are the kit's
+best effort and were not tried.
 
 ## Credits
 

@@ -11,21 +11,21 @@
 ##
 ## Developed by Sultan Al Isaiee @foxoman -- www.foxoman.net
 
-import std/[os, strutils, tables, sets, json, atomics, math]
+import std/[os, strutils, tables, sets, json, atomics, math, times]
 import retroui/uirelays/services
-import retroui, retroui/[feed, mobile, htmlview, jobs, native, device, system, secrets, motion, picture]
-import jamra/[model, hnhtml, store, repo, account, preview]
+import retroui, retroui/[feed, mobile, htmlview, jobs, native, device, system, secrets, motion, picture, notify, bgcheck, business]
+import jamra/[model, hnhtml, store, repo, account, preview, article, watch, lang_ar]
 
 const
   AppName = "Jamra"
-  AppVersion = "0.7.2"
+  AppVersion = "0.8.0"
 
 # ---- what the app keeps ---------------------------------------------------------------------------
 
 type
   Dest = enum dFront, dLatest, dBest, dAsk, dShow, dJobs, dSaved, dHistory, dHidden, dSearch, dMore
   Shape = enum shPhone, shStrip, shRail, shWide
-  DetailKind = enum dkNone, dkThread, dkProfile, dkSettings, dkKeys, dkWeb
+  DetailKind = enum dkNone, dkThread, dkProfile, dkSettings, dkKeys, dkWeb, dkArticle
   Entry = object
     kind: DetailKind
     id: int
@@ -77,6 +77,8 @@ type
     codeSel: Table[int, int]
     counts, title, footer: string
     placed: bool
+    mark, onlyBy: string       # (an author whose replies are marked; the only one shown)
+    tapRow, tapAt: int         # (the last tap on a reply: a second soon after folds it)
   PvState = object
     state: int               # 0 not asked for, 1 coming, 2 here, 3 none to show
     pv: Preview
@@ -162,6 +164,22 @@ var
   actJob: Job[string]          # (a reply, a vote or a story on its way)
   actKind = 0                  # (1 a reply, 2 a vote, 3 a story)
   webTitle = ""
+  followed: HashSet[int]       # (the stories whose new comments are told)
+  watchJob: Job[seq[Notice]]
+  watchedAt = 0
+  splitPos = 0                 # (where the list ends and the discussion begins, pixels; 0: not set yet)
+  art: tuple[url: string, job: Job[Article], has: bool, a: Article, html: string, at: int]
+  idsJob: Job[ItemsResult]     # (Favourites, Upvoted: their items on the way)
+  idsOrder: seq[int]
+  listJob: Job[tuple[ids: seq[int], error: string]]
+  listTitle = ""               # (what the search list shows instead of a search: "Favourites")
+  replyEdit = false            # (the reply sheet changes a comment of the member's)
+  askDelete = 0
+  askDeleteOpen = false
+  voteId = 0
+  edge: tuple[on: bool, x, y: int]   # (a finger that came in from the screen's edge: Back)
+  langKey = ""
+  widgetLine = ""
   sampleHtml = ""              # (Settings: a few lines in the reading text as it is set)
   sampleAt = -1
   accountOpen = false          # (the account's menu, out of its button)
@@ -228,14 +246,31 @@ proc applyTheme() =
              of 1: false
              of 2: true
              of 3: luminance(back) < 0.42
-             else: systemDarkMode()
-  let key = $dark & $p.appearance & p.background & p.accentHex & $p.textSize & $p.lineSpacing
+             else:
+               # (the system's, or -- between the hours the reader set -- dark)
+               let h = now().hour
+               systemDarkMode() or (p.nightFrom != p.nightTo and
+                 (if p.nightFrom < p.nightTo: h >= p.nightFrom and h < p.nightTo
+                  else: h >= p.nightFrom or h < p.nightTo))
+  let key = $dark & $p.appearance & p.background & p.accentHex & $p.textSize & $p.lineSpacing & $p.trueBlack &
+            $p.readFont
+  # the interface's language: the reader's choice, else the system's
+  let lang = case p.language
+             of 1: "en"
+             of 2: "ar"
+             else: (if systemLanguage().toLowerAscii.startsWith("ar"): "ar" else: "en")
+  if lang != langKey:
+    langKey = lang
+    if lang == "ar": setUiLanguage("ar", Arabic) else: setUiLanguage("")
+    inc version
+    ui.redraw = true
   if key == themeKey: return
   themeKey = key
   let acc = hexColor(p.accentHex)
   var sc = if dark: SchemeColors(accent: acc, paper: color(0x1E, 0x1D, 0x1C), ink: color(0xF3, 0xF0, 0xEB), dark: true)
            else: SchemeColors(accent: acc, paper: color(0xF4, 0xF2, 0xEE), ink: color(0x1D, 0x1B, 0x19), dark: false)
   if p.appearance == 3: sc.paper = back
+  elif dark and p.trueBlack: sc.paper = color(0, 0, 0)
   ui.theme = schemeOf(sc)
   inc themeAt
   ui.redraw = true
@@ -245,7 +280,18 @@ proc htmlColors(): HtmlColors =
   HtmlColors(text: hexOf(t.text), muted: hexOf(secondaryText()), link: hexOf(flatInk()),
              rule: hexOf(mixColor(t.window, t.text, 0.35)),
              mark: hexOf(mixColor(t.window, accentColor(), 0.45)), markText: hexOf(t.text),
-             codeBack: hexOf(mixColor(t.window, t.text, 0.08)))
+             codeBack: hexOf(mixColor(t.window, t.text, 0.08)),
+             font: ["", "serif", "monospace"][prefs().readFont], dir: "ltr")   # (Hacker News is written in English)
+
+proc readBlock(html: string): HtmlEvent {.discardable.} =
+  ## A text of Hacker News laid out: left to right whatever the interface's side is (it is
+  ## written in English; in an Arabic interface its words would else be set from the right).
+  ## (the kit's `htmlView` keeps its sides by itself; its `htmlBlock`, as of 0.99.36, does not)
+  if not ui.rtl: return htmlBlock(html)
+  let (x0, _) = layoutOrigin()
+  beginKeepSides(rect(x0, layoutY(), available(), dp(8)))
+  result = htmlBlock(html)
+  endKeepSides()
 
 proc readPx(): int = BaseReadPx * prefs().textSize div 100
 
@@ -422,7 +468,7 @@ proc refreshShown(d: Dest) =
                      of srcStale: " · Offline copy"
                      of srcCache: " · Kept copy"
                      else: " · Updated")
-  L.unreadLabel = if L.unread > 0: "Unread  " & $L.unread else: "Unread"
+  L.unreadLabel = if L.unread > 0: tr("Unread") & "  " & $L.unread else: "Unread"
 
 # ---- opening things -------------------------------------------------------------------------------
 
@@ -578,6 +624,7 @@ proc submitSearch(text: string) =
     sError = "Type what to search for."
     return
   sQuery = q
+  listTitle = ""
   if t.len > 0:
     st.addRecent(t)
     touchState()
@@ -597,7 +644,8 @@ proc startReply(parent: int; isComment: bool; under: string) =
   if not session.signedIn:
     askSignIn("Sign in to reply.")
     return
-  if replyTo != parent: replyText = ""
+  if replyTo != parent or replyEdit: replyText = ""
+  replyEdit = false
   replyTo = parent
   replyIsComment = isComment
   replyUnder = under
@@ -610,6 +658,7 @@ proc startVote(id: int) =
     askSignIn("Sign in to vote.")
     return
   if actJob != nil and actJob.running: return
+  voteId = id
   let s = session
   actKind = 2
   actJob = job(proc (): string = upvote(s, id))
@@ -657,7 +706,17 @@ proc takeAccount() =
       else:
         replyNote = err
         if err != SignedOut: replyOpen = true      # (what was written is still in the sheet)
-    of 2: say(if err.len == 0: "Voted up" else: err)
+    of 2:
+      if err.len == 0:
+        st.voted.incl voteId
+        touchState()
+        haptic(hSuccess)
+      say(if err.len == 0: "Voted up" else: err)
+    of 4:
+      if err.len == 0:
+        say("Deleted")
+        if current().kind == dkThread: loadReader(poRefresh)
+      else: say(err)
     of 3:
       if err.len == 0:
         (subTitle, subUrl, subText) = ("", "", "")
@@ -789,7 +848,8 @@ proc accountSheets() =
       moment = (1, ui.now, u)
       signJob = job(proc (): tuple[session: Session, error: string] = login(u, pw))
     elif not signOpen: pwBox = ""
-  if beginModalSheet(replyOpen, (if replyIsComment: "Reply" else: "Add a comment"), done = "Post",
+  if beginModalSheet(replyOpen, (if replyEdit: "Edit your comment" elif replyIsComment: "Reply" else: "Add a comment"),
+                     done = (if replyEdit: "Save" else: "Post"),
                      doneEnabled = replyText.strip.len > 0 and actJob == nil):
     if replyUnder.len > 0: label(replyUnder, 0.85, color = secondaryText())
     if replyNote.len > 0: noticeCard(nfBan, "Not posted", replyNote, bkWarning)
@@ -797,9 +857,16 @@ proc accountSheets() =
     label("As " & session.user & ". A blank line starts a paragraph; *asterisks* make italics; " &
           "lines indented two spaces are code.", 0.85, color = secondaryText())
     if endModalSheet(replyOpen) == shDone:
-      let (s, id, isC, text) = (session, replyTo, replyIsComment, replyText)
+      let (s, id, isC, text, editing) = (session, replyTo, replyIsComment, replyText, replyEdit)
       actKind = 1
-      actJob = job(proc (): string = reply(s, id, isC, text))
+      actJob = job(proc (): string = (if editing: editComment(s, id, text) else: reply(s, id, isC, text)))
+  case alertBox(askDeleteOpen, "Delete your comment?", "Hacker News removes it for everyone. This cannot be undone.",
+                ["Cancel", "Delete"], cancel = 0)
+  of 1:
+    let (s, id) = (session, askDelete)
+    actKind = 4
+    actJob = job(proc (): string = deleteComment(s, id))
+  else: discard
   if beginModalSheet(submitOpen, "Submit a story", done = "Submit",
                      doneEnabled = subTitle.strip.len > 0 and (subUrl.strip.len > 0 or subText.strip.len > 0) and
                                    actJob == nil):
@@ -813,6 +880,81 @@ proc accountSheets() =
       let (s, t, u, x) = (session, subTitle, subUrl, subText)
       actKind = 3
       actJob = job(proc (): string = submit(s, t, u, x))
+
+# ---- following, the member's lists ------------------------------------------------------------------
+
+proc toggleFollow(it: Item) =
+  let on = it.id notin followed
+  if on: followed.incl it.id else: followed.excl it.id
+  let (path, copy) = (dbPath, it)
+  discard job(proc (): bool =
+    setFollowed(path, copy, on)
+    true)
+  say(if on: "Following: you are told of new comments" else: "No longer following")
+
+proc tell(n: Notice) =
+  if not notify(n.title, n.body, app = AppName, tag = n.tag): say(n.title & " · " & n.body)
+
+proc watchNow() =
+  ## Every ten minutes while Jamra is open (the system runs the same check while it is closed).
+  if watchJob != nil and watchJob.ended:
+    if not watchJob.failed:
+      for n in watchJob.take: tell(n)
+    watchJob = nil
+  if not st.prefs.notifyNews or (followed.len == 0 and not session.signedIn): return
+  if watchJob == nil and (watchedAt == 0 or ui.now - watchedAt > 600_000):
+    watchedAt = max(1, ui.now)
+    let (path, who) = (dbPath, session.user)
+    watchJob = job(proc (): seq[Notice] = check(path, who))
+
+proc showMemberList(title, which: string) =
+  ## Favourites or Upvoted: asked of the site, then their items, in the search's list.
+  if not session.signedIn:
+    askSignIn("Sign in to see your " & title.toLowerAscii & ".")
+    return
+  listTitle = title
+  dest = dSearch
+  template L: untyped = lists[dSearch]
+  L.items.setLen 0
+  L.asked = true
+  L.loaded = false
+  L.feed.error = ""
+  L.feed.loading = true
+  inc version
+  let s = session
+  listJob = job(proc (): tuple[ids: seq[int], error: string] = memberList(s, which))
+
+proc takeMemberList() =
+  template L: untyped = lists[dSearch]
+  if listJob != nil and listJob.ended:
+    let r = if listJob.failed: (ids: newSeq[int](), error: listJob.error) else: listJob.take
+    listJob = nil
+    if r.error.len > 0:
+      L.feed.loading = false
+      L.feed.error = r.error
+    else:
+      idsOrder = r.ids
+      let (path, ids) = (dbPath, r.ids)
+      idsJob = job(proc (): ItemsResult = retryItems(path, ids))
+  if idsJob != nil and idsJob.ended:
+    L.feed.loading = false
+    if not idsJob.failed:
+      let r = idsJob.take
+      L.items.setLen 0
+      for id in idsOrder:
+        if id in r.items: L.items.add r.items[id]
+      L.total = L.items.len
+      L.pages = 1
+      L.page = 0
+      L.loaded = true
+      inc version
+    idsJob = nil
+
+proc openArticle(url: string) =
+  ## Reader mode: the article's own words, in Jamra.
+  let safe = safeLink(url)
+  if safe.len == 0: return
+  push(Entry(kind: dkArticle, user: safe))
 
 # ---- what can be done to a story ------------------------------------------------------------------
 
@@ -878,7 +1020,11 @@ proc startDownload(it: Item) =
   let id = it.id
   let stop = addr dlStop
   let count = addr dlCount
-  dlJob = job(proc (): DownloadResult = downloadThread(path, id, stop, count))
+  let link = it.url
+  dlJob = job(proc (): DownloadResult =
+    result = downloadThread(path, id, stop, count)
+    if link.len > 0 and not result.cancelled: discard loadArticle(path, link)    # (its article with it)
+  )
 
 proc downloadMark(r: Rect; small = false) =
   ## A download going on, drawn over its icon at `r`: an arc of the accent going round it and an
@@ -1012,7 +1158,8 @@ proc storyRow(it: Item; chosen: bool) =
   var titleY = y0
   template counts: untyped =
     if t.points.len > 0:
-      iconLabel(nfArrowUp, t.points, secondaryText(), secondaryText())
+      let up = if it.id in st.voted: flatInk() else: secondaryText()
+      iconLabel(nfArrowUp, t.points, up, up)
       iconLabel(nfComment, t.replies, secondaryText(), secondaryText())
       if fresh > 0: label("+" & $fresh, 0.85, bold = true, color = flatInk()) else: space(0)
     else:
@@ -1072,7 +1219,7 @@ proc listHeader(d: Dest; showTools: bool) =
   template L: untyped = lists[d]
   row([-1, 0, 0, 0]):
     col:
-      heading(DestNames[d], 2)
+      heading((if d == dSearch and listTitle.len > 0: listTitle else: DestNames[d]), 2)
       if L.subtitle.len > 0: label(L.subtitle, 0.85, color = secondaryText())
     if showTools and isPublic(d):
       if toolButton(nfRefresh, "Refresh (R)", size = 1.2): startFeed(d, 0, poRefresh)
@@ -1115,13 +1262,15 @@ proc listHeader(d: Dest; showTools: bool) =
     if searchBox(findBox, "Find in " & DestNames[d]): inc version
   busyBar(L.feed.refreshing, name = "Refreshing")
 
-proc storyList(d: Dest; showTools: bool) =
+proc storyList(d: Dest; showTools: bool; wide = false) =
   ## A list of stories: a public feed, a library collection, the search's results.
   template L: untyped = lists[d]
   if isPublic(d):
     if not L.asked: startFeed(d, 0, poCacheFirst)
     takeFeed(d)
-  elif d == dSearch: takeSearch()
+  elif d == dSearch:
+    takeSearch()
+    takeMemberList()
   refreshShown(d)
   listHeader(d, showTools)
   L.feed.empty =
@@ -1134,7 +1283,29 @@ proc storyList(d: Dest; showTools: bool) =
     else: "No stories."
   let extra = if L.failed.len > 0 or (unreadOnly and hasMore(d)): 1 else: 0
   let n = L.shown.len
-  for i in feed(n + extra, L.feed, key = "list" & $ord(d), rowH = 92):
+  let cols = if wide and layoutWidth() >= dp(760): 2 else: 1
+  let rowsN = (n + cols - 1) div cols
+  var tappedItem = -1
+  template cell(k: int) =
+    let it {.cursor.} = L.items[L.shown[k]]
+    let (x0, _) = layoutOrigin()
+    let y0 = layoutY()
+    withId(it.id):
+      storyRow(it, it.id == reader.id and current().kind == dkThread)
+      let whole = rect(x0, y0, layoutWidth(), layoutY() - y0)
+      let a = liftMenu(whole, "story", storyActions(it))
+      if a >= 0: doStoryAction(it, a)
+      let sw = rowSwipe(it.id, whole, st.isSaved(it.id), st.isHidden(it.id))
+      if sw >= 0: doStoryAction(it, sw)
+      if ui.released and mouseIn(whole): tappedItem = k
+  for i in feed(rowsN + extra, L.feed, key = "list" & $ord(d) & $cols, rowH = 92):
+    if cols == 2 and i < rowsN:
+      row([-1, 24, -1]):
+        col: cell(i * 2)
+        space(0)
+        col:
+          if i * 2 + 1 < n: cell(i * 2 + 1)
+      continue
     if i >= n:
       # the list's foot: what could not be got, more unread
       row:
@@ -1145,18 +1316,10 @@ proc storyList(d: Dest; showTools: bool) =
             L.rjob = job(proc (): ItemsResult = retryItems(path, ids))
         if unreadOnly and hasMore(d) and button("Find more unread"): startFeed(d, L.page + 1, poCacheFirst)
       continue
-    let it {.cursor.} = L.items[L.shown[i]]
-    let (x0, _) = layoutOrigin()
-    let y0 = layoutY()
-    withId(it.id):
-      storyRow(it, it.id == reader.id and current().kind == dkThread)
-      let whole = rect(x0, y0, layoutWidth(), layoutY() - y0)
-      let a = liftMenu(whole, "story", storyActions(it))
-      if a >= 0: doStoryAction(it, a)
-      let sw = rowSwipe(it.id, whole, st.isSaved(it.id), st.isHidden(it.id))
-      if sw >= 0: doStoryAction(it, sw)
-  if L.feed.tapped >= 0 and L.feed.tapped < n and swipe.mode != 1 and ui.frameNo - swipe.frame > 1:
-    openFromList(d, L.items[L.shown[L.feed.tapped]])
+    cell(i)
+  if L.feed.tapped >= 0 and L.feed.tapped < rowsN and swipe.mode != 1 and ui.frameNo - swipe.frame > 1:
+    let k = if cols == 1: L.feed.tapped else: tappedItem
+    if k >= 0 and k < n: openFromList(d, L.items[L.shown[k]])
   if L.feed.refresh and isPublic(d): startFeed(d, 0, poRefresh)
   if L.feed.retry:
     if isPublic(d): startFeed(d, 0, poRefresh) elif d == dSearch: startSearch(0, poRefresh)
@@ -1184,14 +1347,14 @@ proc storyList(d: Dest; showTools: bool) =
 
 # ---- the search page ------------------------------------------------------------------------------
 
-proc searchPage(showTools: bool) =
+proc searchPage(showTools: bool; wide = false) =
   template L: untyped = lists[dSearch]
   if L.asked and (L.loaded or L.feed.loading or L.feed.error.len > 0):
     row:
       if button("Edit search", nfArrowLeft):
         L.asked = false
         focusOn = 1
-    storyList(dSearch, showTools)
+    storyList(dSearch, showTools, wide)
     return
   beginPanel(-1, "searchform", plain = true)
   heading("Search", 2)
@@ -1247,6 +1410,8 @@ proc morePage() =
       if tableRow("Saved for later", glyph = nfBookmark, accessory = taChevron, count = $st.saved.len).clicked: dest = dSaved
       if tableRow("History", glyph = nfHistory, accessory = taChevron, count = $st.readAt.len).clicked: dest = dHistory
       if tableRow("Hidden stories", glyph = nfEyeSlash, accessory = taChevron, count = $st.hidden.len).clicked: dest = dHidden
+      discard tableRow("Following", glyph = nfEye, count = $followed.len,
+                       subtitle = "Follow a story from its More menu to be told of new comments")
       if tableRow("Downloaded", glyph = nfCloudDownload, accessory = taChevron, count = $st.downloads.len).clicked:
         onlyDownloads = true
         inc version
@@ -1254,6 +1419,14 @@ proc morePage() =
     tableGroup("Hacker News"):
       if session.signedIn:
         if tableRow(session.user, glyph = nfUser, subtitle = "Signed in", accessory = taChevron).clicked: openUser(session.user)
+        if tableRow("My stories", glyph = nfNewspaper, accessory = taChevron).clicked:
+          (sAuthor, sKind, sText) = (session.user, 0, "")
+          submitSearch("")
+        if tableRow("My comments", glyph = nfComments, accessory = taChevron).clicked:
+          (sAuthor, sKind, sText) = (session.user, 1, "")
+          submitSearch("")
+        if tableRow("Favourites", glyph = nfStar, accessory = taChevron).clicked: showMemberList("Favourites", "favorites")
+        if tableRow("Upvoted", glyph = nfArrowUp, accessory = taChevron).clicked: showMemberList("Upvoted", "upvoted")
         if tableRow("Submit a story", glyph = nfPlus, accessory = taChevron).clicked:
           subNote = ""
           submitOpen = true
@@ -1295,7 +1468,7 @@ proc rebuildRows() =
   r.rows.setLen 0
   r.matches.setLen 0
   if not r.has: return
-  let filtering = r.needle.len > 0 or r.newOnly
+  let filtering = r.needle.len > 0 or r.newOnly or r.onlyBy.len > 0
   var keep, hit: HashSet[int]
   r.newCount = 0
   for id, it in r.thread.items:
@@ -1305,6 +1478,7 @@ proc rebuildRows() =
     if not filtering: continue
     var m = true
     if r.newOnly and not isNew: m = false
+    if r.onlyBy.len > 0 and it.by != r.onlyBy: m = false
     if m and r.needle.len > 0:
       m = r.needle in it.by.toLowerAscii or docOf(id).matches(r.needle)
     if m:
@@ -1351,6 +1525,7 @@ proc rebuildRows() =
   r.counts = if r.thread.root.kind == ikJob: ""
              elif r.needle.len > 0: plural(r.matches.len, "match", "matches")
              elif r.newOnly: plural(r.newCount, "new reply", "new replies")
+             elif r.onlyBy.len > 0: plural(r.matches.len, "reply", "replies") & " by " & r.onlyBy
              else: plural(max(n, r.thread.items.len - r.thread.root.parts.len), "comment", "comments")
   r.footer = plural(r.thread.items.len - r.thread.root.parts.len, "comment", "comments") & " loaded"
   if r.thread.pending.len > 0: r.footer.add " · " & $r.thread.pending.len & " more to load"
@@ -1390,6 +1565,11 @@ proc takeReader() =
     if t.root.kind != ikComment:
       st.markRead(t.root, nowUnix())
       if unreadOnly: keptShown.incl t.root.id
+      if t.root.id in followed:
+        let (path, id, n) = (dbPath, t.root.id, t.root.descendants)
+        discard job(proc (): bool =
+          seen(path, id, n)
+          true)
     touchState()
   if t.error.len > 0 and t.source == srcStale: say("Showing the copy kept on this device.")
   inc version
@@ -1420,6 +1600,7 @@ proc readInContext(id: int) =
   r.find = ""
   r.needle = ""
   r.newOnly = false
+  r.onlyBy = ""
   var up = id
   var hops = 0
   while up in r.thread.items and hops < 512:
@@ -1501,7 +1682,17 @@ proc linkCard(url: string) =
       picture(pv.image, 0, 0, ratio = 1.91)
       words()
     else: words()
+    let (cx0, _) = layoutOrigin()
+    let top = layoutY()
     if endSurfaceCard().clicked: openLink(url)
+    # held (or a right click): what else can be done with the link
+    case liftMenu(rect(cx0, top - dp(60), layoutWidth(), dp(60)), "link" & url,
+                  ["Open the page", "Open in the browser", "Copy link", "Share"])
+    of 0: openLink(url)
+    of 1: discard openUrl(url)
+    of 2: copyText(url, "Link")
+    of 3: shareLink(pv.title, url)
+    else: discard
   else: discard
 
 var codeLines: Table[int, seq[string]]
@@ -1529,7 +1720,7 @@ proc body(id: int) =
             if key in reader.wrapOff: reader.wrapOff.excl key else: reader.wrapOff.incl key
           copyButton(d.blocks[i].code, "Copy code")
         if key notin reader.wrapOff:
-          htmlBlock(htmlFor(id, part, d.blocks.toOpenArray(i, i)))
+          readBlock(htmlFor(id, part, d.blocks.toOpenArray(i, i)))
         else:
           var sel = reader.codeSel.getOrDefault(key, 0)
           let k = key
@@ -1541,7 +1732,7 @@ proc body(id: int) =
     else:
       var j = i
       while j < d.blocks.len and d.blocks[j].kind != bkCode: inc j
-      let ev = htmlBlock(htmlFor(id, part, d.blocks.toOpenArray(i, j - 1)))
+      let ev = readBlock(htmlFor(id, part, d.blocks.toOpenArray(i, j - 1)))
       if ev.link.len > 0: openLink(ev.link)
       i = j
     inc part
@@ -1575,11 +1766,14 @@ proc storyHead() =
             0.85, color = secondaryText())
     row:
       if it.url.len > 0 and button("Read article", nfExternalLink): openLink(it.url)
+      if it.url.len > 0 and button("Reader", nfFont): openArticle(it.url)
       if toolButton(nfCopy, "Copy the discussion's link", size = 1.2): copyText(hnItemLink(it.id), "Link")
       if it.kind != ikJob and button("Reply", nfComment): startReply(it.id, false, it.title)
-      let a = menuButton("More", ["Vote up", "Open on Hacker News", "Search this discussion", "Share",
+      let a = menuButton("More", [(if it.id in st.voted: "Voted up" else: "Vote up"), "Open on Hacker News",
+                                  "Search this discussion", "Share",
                                   (if st.isHidden(it.id): "Restore" else: "Hide"),
-                                  (if st.isRead(it.id): "Mark unread" else: "Mark read")])
+                                  (if st.isRead(it.id): "Mark unread" else: "Mark read"),
+                                  (if it.id in followed: "Unfollow" else: "Follow")])
       case a
       of 0: startVote(it.id)
       of 1: discard openUrl(hnItemLink(it.id))
@@ -1593,6 +1787,7 @@ proc storyHead() =
       of 3: shareLink(it.title, (if it.url.len > 0: it.url else: hnItemLink(it.id)))
       of 4: toggleHidden(it)
       of 5: toggleRead(it)
+      of 6: toggleFollow(it)
       else: discard
     if it.text.len > 0: body(it.id)
     if it.parts.len > 0:
@@ -1614,7 +1809,11 @@ proc storyHead() =
   if it.kind != ikJob:
     row:
       label(r.counts, 1.1, bold = true)
-      if r.needle.len == 0 and not r.newOnly:
+      if r.onlyBy.len > 0:
+        if toolButton("Everyone", "Show every reply again"):
+          r.onlyBy = ""
+          inc version
+      elif r.needle.len == 0 and not r.newOnly:
         if combo(["Ranked", "Newest", "Oldest"], r.order, w = 110): rebuildRows()
       if r.newCount > 0 or r.newOnly:
         if toolButton(plural(r.newCount, "new reply", "new replies"), "Only the replies new since your last visit",
@@ -1644,6 +1843,7 @@ proc replyRow(cr: CRow; at: int) =
   let y0 = layoutY()
   let own = it.by.len > 0 and it.by == r.thread.root.by
   let face = if cr.context: mixColor(ui.theme.window, ui.theme.text, 0.035)
+             elif r.mark.len > 0 and it.by == r.mark: mixColor(flatCard(), goodColor(), 0.22)
              elif own: mixColor(flatCard(), accentColor(), 0.16)
              elif cr.depth == 0: flatCard()
              else: mixColor(flatCard(), accentColor(), 0.06)
@@ -1659,7 +1859,7 @@ proc replyRow(cr: CRow; at: int) =
       if cr.folded and cr.hiddenReplies > 0:
         label("· " & plural(cr.hiddenReplies, "reply", "replies"), 0.85, color = secondaryText())
       spring()
-      if cr.context or r.needle.len > 0 or r.newOnly:
+      if cr.context or r.needle.len > 0 or r.newOnly or r.onlyBy.len > 0:
         if toolButton("In context", "Read this reply in the whole thread (Ctrl+Enter)"): readInContext(it.id)
       else:
         if toolButton((if cr.folded: nfChevronDown else: nfChevronUp),
@@ -1703,6 +1903,24 @@ proc replyMenu() =
     if menuRow in r.thread.items:
       let it {.cursor.} = r.thread.items[menuRow]
       if menuItem("Reply"): startReply(it.id, true, "To " & it.by & ": " & docOf(it.id).preview(120))
+      if session.signedIn and it.by == session.user:
+        if menuItem("Edit"):
+          replyEdit = true
+          replyTo = it.id
+          replyIsComment = true
+          replyUnder = "Hacker News lets a comment be changed for a while after it is posted."
+          replyNote = ""
+          replyText = docOf(it.id).plainText
+          replyOpen = true
+          focusFirstText(inDialog = true)
+        if menuItem("Delete"):
+          askDelete = it.id
+          askDeleteOpen = true
+      if menuItem((if r.mark == it.by: "Stop highlighting" else: "Highlight this author"), enabled = it.by.len > 0):
+        r.mark = if r.mark == it.by: "" else: it.by
+      if menuItem("Only this author", enabled = it.by.len > 0):
+        r.onlyBy = it.by
+        inc version
       if menuItem("Vote up"): startVote(it.id)
       if menuItem("Open comment thread"): openItem(it.id)
       if menuItem("Go to parent", enabled = it.parent != r.id and rowOf(it.parent) >= 0): jumpTo(it.parent)
@@ -1787,6 +2005,7 @@ proc readerPage(compact: bool) =
   takeReader()
   if r.has and r.rowsAt != version: rebuildRows()
   readerBar(compact)
+  let barY = layoutY()
   template rows: untyped =
     let n = r.rows.len
     let count = if r.has: n + 2 else: 0
@@ -1807,13 +2026,38 @@ proc readerPage(compact: bool) =
           if dest != dMore and lists[dest].shown.len > 1 and button("Next story", nfArrowDown): nextStory(1)
         space(dp(24))
     if r.feed.refresh or r.feed.retry: loadReader(poRefresh)
-    # a row's top line folds or unfolds it
-    if r.feed.tapped >= 1 and r.feed.tapped <= min(n, r.rows.len) and r.needle.len == 0 and not r.newOnly:
-      toggleFold(r.rows[r.feed.tapped - 1].id)
+    # a reply tapped twice folds or unfolds
+    if r.feed.tapped >= 1 and r.feed.tapped <= min(n, r.rows.len) and r.needle.len == 0 and not r.newOnly and
+       r.onlyBy.len == 0:
+      if r.tapRow == r.feed.tapped and ui.now - r.tapAt < 420:
+        toggleFold(r.rows[r.feed.tapped - 1].id)
+        haptic(hTap)
+        r.tapRow = 0
+      else:
+        r.tapRow = r.feed.tapped
+        r.tapAt = ui.now
   if focusRead or ui.w > dp(1500):
     column(maxW = 760): rows()
   else: rows()
   replyMenu()
+  if r.has and r.rows.len > 2:
+    # how far the reading has come, along the window's top edge of the page
+    let frac = clamp(float(max(0, r.feed.last)) / float(r.rows.len), 0.0, 1.0)
+    let (px, _) = layoutOrigin()
+    fill(rect(px, barY, int(float(layoutWidth()) * frac), max(2, dp(2))), accentColor())
+    # the next comment on the story, from wherever the reading is
+    let fab = rect(px + layoutWidth() - dp(60), ui.h - dp(if onePane(): 132 else: 76), dp(46), dp(46))
+    let h = control(idOf("nextTop"), fab, arButton, "Next comment")
+    cardFace(fab, 23.0, tint = (if h.down: mixColor(flatCard(), accentColor(), 0.3) else: flatCard()), elevation = 2)
+    let (cx, cy) = (fab.x + fab.w div 2, fab.y + fab.h div 2)
+    for o in 0 .. 1:
+      line(cx - dp(7), cy - dp(3) + o, cx, cy + dp(4) + o, flatInk())
+      line(cx + dp(7), cy - dp(3) + o, cx, cy + dp(4) + o, flatInk())
+    if h.clicked:
+      for i in max(0, r.feed.first) ..< r.rows.len:
+        if r.rows[i].depth == 0 and i + 1 > r.feed.first:
+          r.feed.scrollTo(i + 1)
+          break
   # back where it was left
   if r.has and not r.placed and r.rows.len > 0:
     r.placed = true
@@ -1852,7 +2096,7 @@ proc profilePage() =
         if p.aboutAt != themeAt:
           p.aboutAt = themeAt
           p.about = toHtml(parseHtml(u.about).blocks, htmlColors(), readPx(), prefs().lineSpacing)
-        let ev = htmlBlock(p.about)
+        let ev = readBlock(p.about)
         if ev.link.len > 0: openLink(ev.link)
       row:
         if button("All stories"):
@@ -1935,6 +2179,8 @@ proc settingsPage() =
       if settingCombo("Accent", ["Amber", "Rust", "Moss", "Teal", "Indigo", "Plum", "Custom"], pick):
         if pick < AccentNames.len: p.accent = AccentNames[pick]
         elif acc >= 0: p.accent = AccentHex[acc]
+      settingToggle("True black", p.trueBlack, "A dark appearance on black")
+      settingChoice("Language", ["System", "English", "العربية"], p.language)
       settingToggle("Compact story rows", p.compactRows, "The source, author and age on one line")
       settingToggle("Link previews", p.linkPreviews,
                     "A card for the links in a reply. Each linked site is asked for its title and picture")
@@ -1996,9 +2242,10 @@ proc settingsPage() =
         htmlColors(), readPx(), prefs().lineSpacing)
     beginSurfaceCard(pad = 14, key = "sample")
     label("Preview", 0.8, bold = true, color = secondaryText())
-    htmlBlock(sampleHtml)
+    readBlock(sampleHtml)
     endSurfaceCard()
     tableGroup("", "Applies to stories, replies and biographies, not to the lists."):
+      settingChoice("Typeface", ["Sans", "Serif", "Mono"], p.readFont)
       settingSlider("Type size", p.textSize, 80, 160, suffix = "%")
       settingSlider("Line spacing", p.lineSpacing, 110, 190, suffix = "%")
       if tableButton("Reset theme and type"):
@@ -2023,6 +2270,13 @@ proc settingsPage() =
         draftOn = false
         accentBox = ""
         backBox = ""
+    tableGroup("Dark at night", "With Colors on System: dark between these hours, whatever the system says. " &
+               "The same hour twice: off."):
+      settingSlider("From", p.nightFrom, 0, 23, suffix = ":00")
+      settingSlider("To", p.nightTo, 0, 23, suffix = ":00")
+    tableGroup("Notifications", "Checked every half hour or so while Jamra is closed, every ten minutes while it is open."):
+      settingToggle("Replies and followed stories", p.notifyNews,
+                    "Replies to your comments (signed in), and new comments on the stories you follow")
     tableGroup("Muted in feeds", "A domain mutes its subdomains too; paste an article's link to mute its site."):
       segmented(["Domains", "Authors", "Title keywords"], ruleKind)
     var before = ruleDraft[ruleKind]
@@ -2166,6 +2420,45 @@ proc webPage() =
     ui.redraw = true
   if ev.back: backLater()
 
+proc articlePage() =
+  ## Reader mode: the article's text in the reading type, nothing of its page run.
+  let url = current().user
+  if art.url != url:
+    art = (url, nil, false, Article(), "", -1)
+    let (path, u) = (dbPath, url)
+    art.job = job(proc (): Article = loadArticle(path, u))
+  if art.job != nil and art.job.ended:
+    art.a = if art.job.failed: Article(error: art.job.error) else: art.job.take
+    art.has = true
+    art.job = nil
+  row([0, -1, 0]):
+    if toolButton(nfArrowLeft, "Back (Esc)", size = 1.2): backLater()
+    col:
+      label(ellipsize((if art.a.title.len > 0: art.a.title else: domainOf(url)), max(dp(60), available() - dp(8)),
+                      style(bold = true)), bold = true)
+      label(domainOf(url), 0.8, color = secondaryText())
+    if toolButton(nfExternalLink, "Open the page", size = 1.2): openLink(url)
+  scrollPage("article", 720, -1, 40):
+    if not art.has: skeletonRows(6, lines = 3, picture = false)
+    elif not art.a.ok:
+      space(dp(40))
+      centered:
+        discard icon(nfNewspaper, secondaryText(), 2.4)
+        label("No article to read here", 1.1, bold = true)
+        label(art.a.error, 0.9, color = secondaryText())
+        if button("Open the page", accent = true): openLink(url)
+    else:
+      if art.at != themeAt:
+        art.at = themeAt
+        var blocks = art.a.articleDoc.blocks
+        if blocks.len > 0 and blocks[0].kind == bkHeading: blocks.delete(0)   # (the title is said above)
+        art.html = toHtml(blocks, htmlColors(), readPx() + 1, prefs().lineSpacing)
+      label(art.a.title, 1.6, bold = true)
+      label(art.a.site, 0.85, color = flatInk())
+      separator()
+      let ev = readBlock(art.html)
+      if ev.link.len > 0: openLink(ev.link)
+
 # ---- the window -----------------------------------------------------------------------------------
 
 proc detailPage(compact: bool) =
@@ -2175,6 +2468,7 @@ proc detailPage(compact: bool) =
   of dkSettings: settingsPage()
   of dkKeys: keysPage()
   of dkWeb: webPage()
+  of dkArticle: articlePage()
   of dkNone:
     # the reading desk: an unread story of the list, to start from
     template L: untyped = lists[dest]
@@ -2192,11 +2486,11 @@ proc detailPage(compact: bool) =
         label("Or start with an unread one:", 0.9, color = secondaryText())
         if button(ellipsize(L.items[pick].title, dp(320), style(bold = true))): openFromList(dest, L.items[pick])
 
-proc listPage(showTools: bool) =
+proc listPage(showTools: bool; wide = false) =
   case dest
-  of dSearch: searchPage(showTools)
+  of dSearch: searchPage(showTools, wide)
   of dMore: morePage()
-  else: storyList(dest, showTools)
+  else: storyList(dest, showTools, wide)
 
 proc goTo(d: Dest) =
   if d == dest and lists[d].feed.first > 0:
@@ -2281,6 +2575,45 @@ proc saveNow(wait: bool) =
       saveAndPrune(path, text, target, saved, false)
       true)
 
+proc panes(tools: bool) =
+  ## The list and the page beside it, the bar between them dragged to share the room.
+  if splitPos == 0: splitPos = dp(min(st.prefs.listWidth, (if shape() == shRail: 300 else: 350)))
+  splitPos = clamp(splitPos, dp(240), max(dp(260), layoutWidth() - dp(380)))
+  split(splitPos, -1):
+    listPage(tools)
+  do:
+    detailPage(false)
+  let w = splitPos * 100 div max(1, dp(100))
+  if not ui.mouseDown and abs(w - st.prefs.listWidth) > 2 and not draftOn:
+    st.prefs.listWidth = clamp(w, 240, 620)
+    touchState()
+
+proc edgeBack() =
+  ## A finger that comes in from the screen's starting edge and goes on across: Back.
+  if not onePane() or current().kind == dkNone: return
+  if ui.pressed and ui.mx < dp(22): edge = (true, ui.mx, ui.my)
+  if edge.on:
+    if ui.mouseDown:
+      let dx = ui.mx - edge.x
+      if dx > dp(12) and abs(ui.my - edge.y) < dx:
+        ui.dragsActive = true
+        let t = clamp(dx / dp(110), 0.0, 1.0)
+        disc(float(dp(18)) * t - float(dp(6)), float(ui.my), float(dp(20)), withAlpha(accentColor(), int(200 * t)))
+        ui.redraw = true
+    else:
+      if ui.mx - edge.x > dp(90) and abs(ui.my - edge.y) < dp(120):
+        haptic(hTap)
+        backLater()
+      edge.on = false
+
+proc widgetNow() =
+  ## The home screen's widget: the front page's first story.
+  template L: untyped = lists[dFront]
+  if L.items.len > 0 and L.items[0].title != widgetLine:
+    widgetLine = L.items[0].title
+    homeWidget("Hacker News", widgetLine & "\n" & plural(L.items[0].score, "point", "points") & " · " &
+               plural(L.items[0].descendants, "comment", "comments"), ["Open"])
+
 const PhoneTabs = [dFront, dLatest, dSearch, dSaved, dMore]
 
 proc takeOutside() =
@@ -2309,6 +2642,14 @@ proc frame() =
   takeDownload()
   takeAccount()
   takePreviews()
+  watchNow()
+  widgetNow()
+  for (tag, action) in notificationActions():
+    # a notification pressed: its story (or the reply it tells of)
+    if tag.startsWith("story") or tag.startsWith("reply"):
+      try: openItem(parseInt(tag[5 .. ^1]))
+      except ValueError: discard
+    elif tag == "widget" and lists[dFront].items.len > 0: openItem(lists[dFront].items[0].id)
   let sh = shape()
   var tab = max(0, PhoneTabs.find(dest))
   if dest notin PhoneTabs: tab = 4
@@ -2354,7 +2695,7 @@ proc frame() =
     if focusRead and current().kind == dkThread:
       detailPage(false)
     elif sh == shWide:
-      row([172, 350, -1]):
+      row([172, -1]):
         col:
           sideMenuHeader("FEEDS")
           for d in PublicFeeds:
@@ -2366,10 +2707,11 @@ proc frame() =
           if sideMenuItem("Hidden stories", nfEyeSlash, selected = dest == dHidden): goTo(dHidden)
           if sideMenuItem("Search", nfSearch, selected = dest == dSearch): goTo(dSearch)
           if sideMenuItem("More", nfEllipsisH, selected = dest == dMore): goTo(dMore)
-        col: listPage(false)
-        col: detailPage(false)
+        col:
+          if current().kind == dkNone and dest != dMore: listPage(false, wide = true)
+          else: panes(false)
     else:
-      row([64, 290, -1]):
+      row([64, -1]):
         col:
           const railDests = [dFront, dLatest, dBest, dAsk, dShow, dJobs, dSaved, dSearch, dMore]
           const railNames = ["Front", "Latest", "Best", "Ask", "Show", "Jobs", "Saved", "Search", "More"]
@@ -2379,8 +2721,10 @@ proc frame() =
           if at < 0: at = railDests.high
           let before = at
           if navRail(railNames, at, glyphs, w = 64) and at != before: goTo(railDests[at])
-        col: listPage(true)
-        col: detailPage(false)
+        col:
+          if current().kind == dkNone and dest != dMore: listPage(true, wide = true)
+          else: panes(true)
+  edgeBack()
   accountSheets()
   accountMenu()
   accountMoment()
@@ -2392,6 +2736,22 @@ proc frame() =
   if dirty and ui.now - dirtyAt >= 800 and (saveJob == nil or saveJob.ended): saveNow(false)
 
 # ---- start ----------------------------------------------------------------------------------------
+
+proc backgroundCheck() {.nimcall, gcsafe.} =
+  ## What the system runs while Jamra is closed: no window here, only the store, the network and
+  ## a notification.
+  {.cast(gcsafe).}:
+    try:
+      let path = getEnv("JAMRA_DATABASE", dataDir(AppName) / "reader.sqlite3")
+      var s = initState()
+      block:
+        let d = openStore(path)
+        discard d.loadState(s)
+        d.close()
+      if not s.prefs.notifyNews: return
+      for n in check(path, loadSecret(AppName, "hn-user")):
+        discard notify(n.title, n.body, app = AppName, tag = n.tag)
+    except CatchableError: discard
 
 proc start() =
   let fx = getEnv("JAMRA_FIXTURES")
@@ -2405,6 +2765,7 @@ proc start() =
   try:
     let d = openStore(dbPath)
     stateError = d.loadState(st)
+    for id in d.loadWatch.followed.keys: followed.incl id
     d.close()
   except CatchableError as e:
     stateError = "The store could not be opened: " & e.msg
@@ -2426,9 +2787,11 @@ proc start() =
       try: openItem(parseInt(args[0]))
       except ValueError: discard
 
+onBackgroundCheck(backgroundCheck)        # (a process started for a check runs only this far)
 setLook(lookHarmony)
 autoFocus = false
 start()
+scheduleBackgroundCheck(if st.prefs.notifyNews: 30 else: 0)
 # (the app's own frame loop, with no `captionBar`: a flat app has no title bar of the kit's on a
 # phone or a tablet -- the page starts under the system's status bar; a desktop keeps its own)
 openApp(AppName, 1440, 940, version = AppVersion, id = "net.foxoman.jamra")

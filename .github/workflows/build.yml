@@ -1,0 +1,60 @@
+# Builds Jamra for Linux, Windows, macOS and Android on every tag (and by hand), and puts the
+# builds on the tag's release. Not yet run: the first run may need a path or a package put right.
+name: build
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, name: jamra-linux-x86_64, exe: jamra }
+          - { os: windows-latest, name: jamra-windows-x86_64.exe, exe: jamra.exe }
+          - { os: macos-latest, name: jamra-macos-arm64, exe: jamra }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jiro4989/setup-nim-action@v2
+        with: { nim-version: "2.4.4", repo-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - name: Linux libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxext-dev libgl1-mesa-dev xvfb
+      - run: nimble install -y retroui
+      - run: nim c -r --hints:off tests/tcore.nim
+      - run: nim c -r --hints:off tests/taccount.nim
+      - run: nim c -d:release --hints:off -o:${{ matrix.exe }} src/jamra.nim
+      - name: Runs and rests (Linux)
+        if: runner.os == 'Linux'
+        run: JAMRA_FIXTURES=$PWD/tests/fixtures JAMRA_DATABASE=/tmp/jamra.db RETRO_SMOKE=14 xvfb-run -a ./jamra
+      - run: mv ${{ matrix.exe }} ${{ matrix.name }}
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with: { name: "${{ matrix.name }}", path: "${{ matrix.name }}" }
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with: { files: "${{ matrix.name }}" }
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jiro4989/setup-nim-action@v2
+        with: { nim-version: "2.4.4", repo-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - run: sudo apt-get update && sudo apt-get install -y clang lld
+      - run: nimble install -y retroui
+      # (signed with your own key when the repository has the two secrets; else retroapk's debug key)
+      - name: The signing key
+        env: { KEY: "${{ secrets.ANDROID_KEY_PEM }}", CERT: "${{ secrets.ANDROID_CERT_DER_BASE64 }}" }
+        run: |
+          if [ -n "$KEY" ]; then printf '%s' "$KEY" > key.pem; printf '%s' "$CERT" | base64 -d > cert.der; fi
+      - run: |
+          if [ -f key.pem ]; then sh tools/apk.sh --key:key.pem --cert:cert.der; else sh tools/apk.sh; fi
+      - uses: actions/upload-artifact@v4
+        with: { name: jamra-android-arm64.apk, path: jamra.apk }
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with: { files: jamra.apk }
