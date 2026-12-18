@@ -18,7 +18,7 @@ import jamra/[model, hnhtml, store, repo, account, preview, article, watch, lang
 
 const
   AppName = "Jamra"
-  AppVersion = "0.8.2"
+  AppVersion = "0.8.3"
 
 # ---- what the app keeps ---------------------------------------------------------------------------
 
@@ -168,6 +168,7 @@ var
   actKind = 0                  # (1 a reply, 2 a vote, 3 a story)
   webTitle = ""
   webLogged = ""
+  webDark = -1
   webFrames = 0
   reportOpen = false
   reportText = ""
@@ -2255,6 +2256,7 @@ proc settingsPage() =
       settingToggle("Compact story rows", p.compactRows, "The source, author and age on one line")
       settingToggle("Link previews", p.linkPreviews,
                     "A card for the links in a reply. Each linked site is asked for its title and picture")
+      settingToggle("Dark web pages", p.darkPages, "A page opened in Jamra is shown dark while Jamra is dark")
       settingChoice("Open links", ["In Jamra", "In the browser"], p.openLinks,
                     (if webHere(): "" else: "This system has no web view: links open in the browser"))
     if p.appearance == 3 or p.accent notin AccentNames:
@@ -2505,6 +2507,12 @@ proc webPage() =
     webLogged = url
     webFrames = 0
     crumb("web: asking the view for " & url & " in " & $remainingH() & " px, dark " & $(luminance(ui.theme.window) < 0.42))
+  # a page shown dark while Jamra is dark (the reader's choice): asked again when either changes
+  let wantDark = prefs().darkPages and luminance(ui.theme.window) < 0.42
+  if webDark != ord(wantDark) or webFrames == 0:
+    webDark = ord(wantDark)
+    webForceDark("article", wantDark)
+    crumb("web: pages dark " & $wantDark)
   let ev {.cursor.} = webView(url, key = "article", engine = weSystem)
   inc webFrames
   if webFrames in [1, 2, 10, 60]: crumb("web: frame " & $webFrames & " drawn, loading " & $ev.loading &
