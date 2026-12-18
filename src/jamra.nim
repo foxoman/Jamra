@@ -12,12 +12,13 @@
 ## Developed by Sultan Al Isaiee @foxoman -- www.foxoman.net
 
 import std/[os, strutils, tables, sets, json, atomics, math]
+import retroui/uirelays/services
 import retroui, retroui/[feed, mobile, htmlview, jobs, native, device, system, secrets, motion, picture]
 import jamra/[model, hnhtml, store, repo, account, preview]
 
 const
   AppName = "Jamra"
-  AppVersion = "0.7.1"
+  AppVersion = "0.7.2"
 
 # ---- what the app keeps ---------------------------------------------------------------------------
 
@@ -161,6 +162,8 @@ var
   actJob: Job[string]          # (a reply, a vote or a story on its way)
   actKind = 0                  # (1 a reply, 2 a vote, 3 a story)
   webTitle = ""
+  sampleHtml = ""              # (Settings: a few lines in the reading text as it is set)
+  sampleAt = -1
   accountOpen = false          # (the account's menu, out of its button)
   accountFrom: Rect
   moment: tuple[kind, since: int, name: string]   # (1 signing in, 2 welcome, 3 goodbye: shown over the page)
@@ -508,7 +511,7 @@ proc applyNavigation() =
 proc webHere(): bool =
   ## This system can show a web page inside the app: Android's and iOS's own web view (reached
   ## through the system), or an engine the kit found on a desktop.
-  useSystemWebView or "system" in webEngineNames()
+  useSystemWebView or "system" in webEngineNames() or getEnv("JAMRA_FORCE_WEB") == "1"   # (the last: a test's)
 
 proc openLink(url: string) =
   ## A link in a text: Hacker News's own items and profiles open here, the rest in the browser.
@@ -1960,13 +1963,42 @@ proc settingsPage() =
               if validHex(backBox): p.background = backBox.toUpperAscii
               else: hexNote = "A color is written #RRGGBB, as #F4F2EE."
       if hexNote.len > 0: label(hexNote, 0.9, color = badColor())
-    tableGroup("Reading text", "Applies to stories, replies and biographies, not to the lists."):
-      case settingButtons("Presets", ["Compact", "Comfortable", "Large", "Extra large"])
-      of 1: (p.textSize, p.lineSpacing) = (90, 135)
-      of 2: (p.textSize, p.lineSpacing) = (100, 150)
-      of 3: (p.textSize, p.lineSpacing) = (118, 160)
-      of 4: (p.textSize, p.lineSpacing) = (135, 170)
-      else: discard
+    # the reading text: four presets to tap, each showing its own size, then the two fine controls,
+    # and a few lines set as they will be read
+    sideMenuHeader("READING TEXT")
+    const presets = [("Compact", 90, 135), ("Comfortable", 100, 150), ("Large", 118, 160), ("Extra large", 135, 170)]
+    template presetCard(i: int) =
+      let (name, size, spacing) = presets[i]
+      let on = p.textSize == size and p.lineSpacing == spacing
+      withId(i):
+        beginSurfaceCard(onTap = true, pad = 12, key = "preset",
+                         tint = (if on: mixColor(flatCard(), accentColor(), 0.16) else: flatCard()))
+        row([-1, 0]):
+          label("Aa", 1.0 + float(i) * 0.28, bold = true, color = (if on: flatInk() else: ui.theme.text))
+          if on: discard icon(nfCheckCircle, flatInk(), 1.1) else: space(0)
+        label(name, bold = on)
+        label($size & "% · " & $spacing & "% spacing", 0.8, color = secondaryText())
+        if endSurfaceCard().clicked: (p.textSize, p.lineSpacing) = (size, spacing)
+    if layoutWidth() >= dp(520):
+      row([-1, -1, -1, -1]):
+        for i in 0 .. 3:
+          col: presetCard(i)
+    else:
+      for pair in [[0, 1], [2, 3]]:
+        row([-1, -1]):
+          for i in pair:
+            col: presetCard(i)
+    if sampleAt != themeAt:
+      sampleAt = themeAt
+      sampleHtml = toHtml(parseHtml("The best tools disappear into the work. You stop noticing the program " &
+        "and only notice what you are making.<p>&gt; Boring is a feature you have to defend.<p>A reply, with " &
+        "<i>emphasis</i>, <code>code</code> and a <a href=\"https://news.ycombinator.com/\">link</a>.").blocks,
+        htmlColors(), readPx(), prefs().lineSpacing)
+    beginSurfaceCard(pad = 14, key = "sample")
+    label("Preview", 0.8, bold = true, color = secondaryText())
+    htmlBlock(sampleHtml)
+    endSurfaceCard()
+    tableGroup("", "Applies to stories, replies and biographies, not to the lists."):
       settingSlider("Type size", p.textSize, 80, 160, suffix = "%")
       settingSlider("Line spacing", p.lineSpacing, 110, 190, suffix = "%")
       if tableButton("Reset theme and type"):
@@ -2365,6 +2397,11 @@ proc start() =
   let fx = getEnv("JAMRA_FIXTURES")
   if fx.len > 0:
     useFixtures(fx)
+    if getEnv("JAMRA_FAKE_RELAY") == "1":
+      # (a test's: the web view asked for as on Android, through the system's relay, answered by nothing)
+      useSystemWebView = true
+      systemRelays.call = proc (name, arg: string): string {.gcsafe, nimcall.} =
+        if name == "web.info": "A page\t40\t1\t1\t0\thttps://a.example/" else: ""
   try:
     let d = openStore(dbPath)
     stateError = d.loadState(st)

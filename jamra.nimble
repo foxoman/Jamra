@@ -1,5 +1,5 @@
 # Package
-version       = "0.7.1"
+version       = "0.7.2"
 author        = "Sultan Al Isaiee (@foxoman)"
 description   = "Jamra: a Hacker News reader made with Retro Nim UI (retroui) in its flat Harmony look"
 license       = "MIT"
