@@ -17,7 +17,7 @@ import jamra/[model, hnhtml, store, repo, account, preview]
 
 const
   AppName = "Jamra"
-  AppVersion = "0.5.0"
+  AppVersion = "0.7.0"
 
 # ---- what the app keeps ---------------------------------------------------------------------------
 
@@ -45,7 +45,7 @@ type
     shown: seq[int]          # (the items a list shows now: their places in `items`)
     shownAt: int             # (the `version` they were worked out for)
     unread: int
-    subtitle: string
+    subtitle, unreadLabel: string
   CRow = object
     id, depth, hiddenReplies: int
     folded, context: bool
@@ -100,6 +100,8 @@ var
   dest = dFront
   lists: array[Dest, ListState]
   unreadOnly = false
+  keptShown: HashSet[int]      # (read while Unread is on: they stay in the list until it is refreshed)
+  listSel = 0                  # (All, Unread: the list's switch)
   trail: seq[Entry]            # (the pages opened in the detail pane; the last is shown)
   reader: Reader
   profile: Profile
@@ -157,6 +159,9 @@ var
   actJob: Job[string]          # (a reply, a vote or a story on its way)
   actKind = 0                  # (1 a reply, 2 a vote, 3 a story)
   webTitle = ""
+  accountOpen = false          # (the account's menu, out of its button)
+  accountFrom: Rect
+  moment: tuple[kind, since: int, name: string]   # (1 signing in, 2 welcome, 3 goodbye: shown over the page)
   previews: Table[string, PvState]   # (the links' cards, by address)
   pvComing: seq[string]
   webBusy = false   # (a story being swiped: mode 1 sideways, 2 not)
@@ -305,6 +310,7 @@ proc takeFeed(d: Dest) =
     L.failed = p.failed
     L.ids = p.ids
     rowTexts.clear()
+    keptShown.clear()
   else:
     var have = initHashSet[int]()
     for it in L.items: have.incl it.id
@@ -397,7 +403,7 @@ proc refreshShown(d: Dest) =
       if not st.shownIn(L.items[i]): continue
       let unread = not st.isRead(L.items[i].id)
       if unread: inc L.unread
-      if unreadOnly and not unread and L.items[i].id != reader.id: continue
+      if unreadOnly and not unread and L.items[i].id != reader.id and L.items[i].id notin keptShown: continue
       L.shown.add i
   # the line under the title
   if d == dSearch:
@@ -411,7 +417,7 @@ proc refreshShown(d: Dest) =
                      of srcStale: " · Offline copy"
                      of srcCache: " · Kept copy"
                      else: " · Updated")
-    if L.unread > 0: L.subtitle.add " · " & $L.unread & " unread"
+  L.unreadLabel = if L.unread > 0: "Unread  " & $L.unread else: "Unread"
 
 # ---- opening things -------------------------------------------------------------------------------
 
@@ -579,24 +585,30 @@ proc startVote(id: int) =
   actJob = job(proc (): string = upvote(s, id))
 
 proc signOut() =
+  moment = (3, ui.now, session.user)
+  haptic(hTap)
   session = Session()
   deleteSecret(AppName, "hn-session")
   deleteSecret(AppName, "hn-user")
-  say("Signed out")
 
 proc takeAccount() =
   ## What the account's work on the workers has answered.
   if signJob != nil and signJob.ended:
     signBusy = false
-    if signJob.failed: askSignIn(signJob.error)
+    if signJob.failed:
+      moment.kind = 0
+      askSignIn(signJob.error)
     else:
       let r = signJob.take
-      if r.error.len > 0: askSignIn(r.error)
+      if r.error.len > 0:
+        moment.kind = 0
+        askSignIn(r.error)
       else:
         session = r.session
+        moment = (2, ui.now, session.user)
+        haptic(hSuccess)
         if not (saveSecret(AppName, "hn-session", session.cookie) and saveSecret(AppName, "hn-user", session.user)):
-          say("Signed in as " & session.user & " (until Jamra closes: the system keeps no secrets here)")
-        else: say("Signed in as " & session.user)
+          say("Signed in until Jamra closes: the system keeps no secrets here")
     signJob = nil
   if actJob != nil and actJob.ended:
     let err = if actJob.failed: actJob.error else: actJob.take
@@ -627,6 +639,108 @@ proc takeAccount() =
     else: discard
     actKind = 0
 
+proc accountButton() =
+  ## The account, where the page's tools are: Sign in, or the member's face with its menu.
+  if signBusy: spinner(dp(20))
+  elif session.signedIn:
+    if avatar(session.user, 26):
+      accountFrom = ui.lastRect
+      accountOpen = true
+    tooltip("Signed in as " & session.user)
+  elif onePane():
+    if toolButton(nfUser, "Sign in to Hacker News: reply, vote, submit", size = 1.2): askSignIn()
+  elif toolButton("Sign in", "Sign in to Hacker News: reply, vote, submit"): askSignIn()
+
+proc accountMenu() =
+  case actionSheet(accountOpen, session.user, ["My profile", "Submit a story", "Sign out"], destructive = 2,
+                   message = "Signed in to Hacker News", anchor = accountFrom)
+  of 0: openUser(session.user)
+  of 1:
+    subNote = ""
+    submitOpen = true
+    focusFirstText(inDialog = true)
+  of 2: signOut()
+  else: discard
+
+proc ease(t: float): float =
+  let u = clamp(t, 0.0, 1.0)
+  1 - (1 - u) * (1 - u) * (1 - u)
+
+proc accountMoment() =
+  ## Signing in, signed in, signed out, said over the page for a moment: a ring going round
+  ## the member's initial while Hacker News answers; closing into a whole one with a check as
+  ## it does; unwinding as the member leaves. A card that rises in and sinks away.
+  if moment.kind == 0: return
+  if moment.since < 0: moment.since = ui.now
+  let still = reducedMotion()
+  let age = ui.now - moment.since
+  let life = case moment.kind
+             of 2: 1700
+             of 3: 1300
+             else: high(int)
+  if age >= life:
+    moment.kind = 0
+    ui.redraw = true
+    return
+  let coming = if still: 1.0 else: ease(age / 240)
+  let going = if still or life == high(int): 0.0 else: ease((age - (life - 260)) / 260)
+  let shown = coming * (1 - going)
+  pushLayer(LayerPopup)
+  fill(rect(0, 0, ui.w, ui.h), withAlpha(color(0, 0, 0), int(70 * shown)))
+  let (cw, ch) = (dp(250), dp(190))
+  let card = rect((ui.w - cw) div 2, (ui.h - ch) div 2 + int(float(dp(26)) * (1 - shown)), cw, ch)
+  if shown > 0.05:
+    cardFace(card, 22.0, elevation = 2)
+    let (cx, cy) = (float(card.x + cw div 2), float(card.y + dp(74)))
+    let rad = float(dp(34))
+    let w = float(dp(4))
+    let part = float(age mod 1000) / 1000.0
+    let track = mixColor(ui.theme.window, ui.theme.text, 0.12)
+    var words = ""
+    case moment.kind
+    of 1:
+      words = "Signing in…"
+      disc(cx, cy, rad - w * 1.6, mixColor(flatCard(), accentColor(), 0.18))
+      ring(cx, cy, rad, w, track)
+      let a = -PI / 2 + 2 * PI * (if still: 0.2 else: part)
+      arc(cx, cy, rad, a, a + PI * 0.8, w, accentColor())
+    of 2:
+      words = "Welcome, " & moment.name
+      let t = if still: 1.0 else: ease(age / 520)
+      disc(cx, cy, (rad - w * 1.6) * (0.85 + 0.15 * t), mixColor(flatCard(), goodColor(), 0.22))
+      ring(cx, cy, rad, w, track)
+      arc(cx, cy, rad, -PI / 2, -PI / 2 + 2 * PI * t, w, goodColor())
+      # the check, drawn as the ring closes: its short stroke, then its long one
+      let k = if still: 1.0 else: ease((age - 300) / 380)
+      if k > 0:
+        let u = rad * 0.38
+        let (ax, ay) = (cx - u, cy + u * 0.05)
+        let (bx, by) = (cx - u * 0.25, cy + u * 0.75)
+        let (ex, ey) = (cx + u * 1.05, cy - u * 0.7)
+        let k1 = min(1.0, k * 2)
+        let k2 = clamp(k * 2 - 1, 0.0, 1.0)
+        for o in -1 .. 1:
+          line(int(ax), int(ay) + o, int(ax + (bx - ax) * k1), int(ay + (by - ay) * k1) + o, goodColor())
+          if k2 > 0: line(int(bx), int(by) + o, int(bx + (ex - bx) * k2), int(by + (ey - by) * k2) + o, goodColor())
+    else:
+      words = "Signed out"
+      let t = if still: 1.0 else: ease(age / 700)
+      disc(cx, cy, (rad - w * 1.6) * (1 - 0.35 * t), mixColor(flatCard(), ui.theme.text, 0.10))
+      ring(cx, cy, rad, w, track)
+      if t < 1: arc(cx, cy, rad, -PI / 2 + 2 * PI * t, 3 * PI / 2, w, secondaryText())
+    if moment.kind != 2 and moment.name.len > 0:
+      let st = style(bold = true, size = 1.5)
+      text(int(cx), int(cy) - lineHeight(st) div 2, moment.name[0 .. 0].toUpperAscii, ui.theme.text, alCenter, st)
+    text(card.x + cw div 2, card.y + dp(132), words, ui.theme.text, alCenter, style(bold = true, size = 1.1))
+    if moment.kind == 3:
+      text(card.x + cw div 2, card.y + dp(156), "See you, " & moment.name, secondaryText(), alCenter, style(size = 0.85))
+    elif moment.kind == 2:
+      text(card.x + cw div 2, card.y + dp(156), "Reply, vote and submit are yours", secondaryText(), alCenter,
+           style(size = 0.85))
+  popLayer()
+  if not still or moment.kind != 1: wakeIn(16)
+  ui.redraw = true
+
 proc accountSheets() =
   ## The sheets to sign in, to reply and to submit a story.
   if beginModalSheet(signOpen, "Sign in to Hacker News", done = "Sign in",
@@ -642,6 +756,7 @@ proc accountSheets() =
       let (u, pw) = (acctBox.strip, pwBox)
       pwBox = ""
       signBusy = true
+      moment = (1, ui.now, u)
       signJob = job(proc (): tuple[session: Session, error: string] = login(u, pw))
     elif not signOpen: pwBox = ""
   if beginModalSheet(replyOpen, (if replyIsComment: "Reply" else: "Add a comment"), done = "Post",
@@ -690,10 +805,36 @@ proc toggleHidden(it: Item) =
     st.setHidden(copy, was)
     touchState())
 
+proc setUnreadOnly(on: bool) =
+  if on != unreadOnly:
+    unreadOnly = on
+    keptShown.clear()
+    inc version
+
 proc toggleRead(it: Item) =
-  if st.isRead(it.id): st.markUnread(it.id)
-  else: st.markRead(it, nowUnix())
+  let was = st.isRead(it.id)
+  if was: st.markUnread(it.id)
+  else:
+    st.markRead(it, nowUnix())
+    if unreadOnly: keptShown.incl it.id
   touchState()
+  say(if was: "Marked unread" else: "Marked read")
+
+proc markListRead(d: Dest) =
+  ## Every story the list shows, read -- with Undo.
+  template L: untyped = lists[d]
+  var items: seq[Item]
+  for i in L.shown: items.add L.items[i]
+  let at = nowUnix()
+  let ids = st.markAllRead(items, at)
+  if ids.len == 0: return
+  if unreadOnly:
+    for id in ids: keptShown.incl id
+  touchState()
+  say(plural(ids.len, "story", "stories") & " marked read", proc () =
+    st.unmarkRead(ids, at)
+    for id in ids: keptShown.excl id
+    touchState())
 
 proc startDownload(it: Item) =
   if dlJob != nil and dlJob.running:
@@ -828,41 +969,59 @@ proc rowSwipe(id: int; r: Rect; saved, hidden: bool): int =
     swipe.mode = 0
 
 proc storyRow(it: Item; chosen: bool) =
-  ## A story in a list: where it is from, its headline, who and when, points and replies.
+  ## A story in a list: where it is from, its headline, who and when, points and replies. One not
+  ## read yet has a dot of the accent before its headline, in bold; a read one is plain and gray,
+  ## with the comments it got since ("+3").
   let t {.cursor.} = textsOf(it)
   let (x0, _) = layoutOrigin()
   let y0 = layoutY()
   let read = st.isRead(it.id)
+  let fresh = st.newComments(it)
   let ink = if read: secondaryText() else: ui.theme.text
-  if prefs().compactRows:
-    label(it.title, bold = not read, color = ink)
-    row([-1, 0, 0]):
-      label(t.source & " · " & t.left, 0.85, color = secondaryText())
-      if t.points.len > 0:
-        iconLabel(nfArrowUp, t.points, secondaryText(), secondaryText())
-        iconLabel(nfComment, t.replies, secondaryText(), secondaryText())
-  else:
-    row([-1, 0, 0, 0]):
-      label(t.source, 0.85, color = secondaryText())
-      if it.id == dlId: downloadMark(place(dp(16), dp(16)), small = true)
-      elif it.id in st.downloads: discard icon(nfCloudDownload, secondaryText(), 0.85)
-      else: space(0)
-      if st.isSaved(it.id): discard icon(nfBookmark, flatInk(), 0.85) else: space(0)
-      if read: discard icon(nfCheck, secondaryText(), 0.85) else: space(0)
-    label((if it.title.len > 0: it.title else: "(no title)"), 1.12, bold = true, color = ink)
-    if t.preview.len > 0: label(t.preview, 0.9, color = secondaryText())
-    row([-1, 0, 0]):
-      label(t.left, 0.85, color = secondaryText())
-      if t.points.len > 0:
-        iconLabel(nfArrowUp, t.points, secondaryText(), secondaryText())
-        iconLabel(nfComment, t.replies, secondaryText(), secondaryText())
-  space(dp(2))
-  separator()
+  let compact = prefs().compactRows
+  var titleY = y0
+  template counts: untyped =
+    if t.points.len > 0:
+      iconLabel(nfArrowUp, t.points, secondaryText(), secondaryText())
+      iconLabel(nfComment, t.replies, secondaryText(), secondaryText())
+      if fresh > 0: label("+" & $fresh, 0.85, bold = true, color = flatInk()) else: space(0)
+    else:
+      space(0)
+      space(0)
+      space(0)
+  row([14, -1]):
+    space(0)
+    col:
+      if compact:
+        titleY = layoutY()
+        label(it.title, bold = not read, color = ink)
+        row([-1, 0, 0, 0]):
+          label(t.source & " · " & t.left, 0.85, color = secondaryText())
+          counts()
+      else:
+        row([-1, 0, 0]):
+          label(t.source, 0.85, color = secondaryText())
+          if it.id == dlId: downloadMark(place(dp(16), dp(16)), small = true)
+          elif it.id in st.downloads: discard icon(nfCloudDownload, secondaryText(), 0.85)
+          else: space(0)
+          if st.isSaved(it.id): discard icon(nfBookmark, flatInk(), 0.85) else: space(0)
+        titleY = layoutY()
+        label((if it.title.len > 0: it.title else: "(no title)"), 1.12, bold = not read, color = ink)
+        if t.preview.len > 0: label(t.preview, 0.9, color = secondaryText())
+        row([-1, 0, 0, 0]):
+          label(t.left, 0.85, color = secondaryText())
+          counts()
+      space(dp(2))
+      separator()
+  if not read:
+    let lh = lineHeight(style(bold = true, size = (if compact: 1.0 else: 1.12)))
+    disc(float(x0 + dp(5)), float(titleY) + lh / 2, float(dp(4)), accentColor())
   if chosen: fill(rect(x0 - dp(6), y0, dp(3), layoutY() - y0 - dp(6)), accentColor())
 
 proc openFromList(d: Dest; it: Item) =
   if it.kind == ikJob and it.text.len == 0 and it.url.len > 0:
     st.markRead(it, nowUnix())
+    if unreadOnly: keptShown.incl it.id
     touchState()
     openLink(it.url)
   else: openItem(it.id)
@@ -885,29 +1044,39 @@ proc listHeader(d: Dest; showTools: bool) =
     col:
       heading(DestNames[d], 2)
       if L.subtitle.len > 0: label(L.subtitle, 0.85, color = secondaryText())
-    if isPublic(d) or d == dSearch:
-      if toolButton("Unread", "Only unread stories (U)", down = unreadOnly):
-        unreadOnly = not unreadOnly
-        inc version
-    elif isLibrary(d):
-      if toolButton(nfSearch, "Find in this collection (Ctrl+F)", down = findOpen, size = 1.2):
-        findOpen = not findOpen
-        if findOpen: focusOn = 2
-        inc version
-    else: space(0)
     if showTools and isPublic(d):
       if toolButton(nfRefresh, "Refresh (R)", size = 1.2): startFeed(d, 0, poRefresh)
     else: space(0)
     if showTools:
       if toolButton(nfCog, "Settings", size = 1.2): push(Entry(kind: dkSettings))
     else: space(0)
+    if showTools: accountButton() else: space(0)
+  if isPublic(d) or d == dSearch:
+    # all of them, or only what is not read yet -- and all of it read at once
+    row([0, -1, 0]):
+      listSel = ord(unreadOnly)
+      if segmented(["All", L.unreadLabel], listSel): setUnreadOnly(listSel == 1)
+      space(0)
+      if toolButton(nfCheck, "Mark all as read", enabled = L.unread > 0, size = 1.1): markListRead(d)
   if d == dSaved:
-    row:
+    row([0, 0, -1, 0]):
       if toolButton("All saved", down = not onlyDownloads) and onlyDownloads:
         onlyDownloads = false
         inc version
       if toolButton("Downloaded", "The discussions kept on this device", down = onlyDownloads) and not onlyDownloads:
         onlyDownloads = true
+        inc version
+      space(0)
+      if toolButton(nfSearch, "Find in this collection (Ctrl+F)", down = findOpen, size = 1.1):
+        findOpen = not findOpen
+        if findOpen: focusOn = 2
+        inc version
+  elif isLibrary(d):
+    row([-1, 0]):
+      space(0)
+      if toolButton(nfSearch, "Find in this collection (Ctrl+F)", down = findOpen, size = 1.1):
+        findOpen = not findOpen
+        if findOpen: focusOn = 2
         inc version
   if isLibrary(d) and findOpen:
     if focusOn == 2:
@@ -931,7 +1100,7 @@ proc storyList(d: Dest; showTools: bool) =
     elif d == dHistory: "Stories you open are listed here."
     elif d == dHidden: "Stories you hide are listed here."
     elif d == dSearch: "No results."
-    elif unreadOnly and L.items.len > 0: "Everything loaded is read."
+    elif unreadOnly and L.items.len > 0: "You are all caught up. Pull down for new stories, or see All."
     else: "No stories."
   let extra = if L.failed.len > 0 or (unreadOnly and hasMore(d)): 1 else: 0
   let n = L.shown.len
@@ -1190,6 +1359,7 @@ proc takeReader() =
     if newest > 0: st.seenMax[r.id] = max(newest, r.newSince)
     if t.root.kind != ikComment:
       st.markRead(t.root, nowUnix())
+      if unreadOnly: keptShown.incl t.root.id
     touchState()
   if t.error.len > 0 and t.source == srcStale: say("Showing the copy kept on this device.")
   inc version
@@ -1898,7 +2068,7 @@ proc keysPage() =
   scrollPage("keys"):
     tableGroup("Anywhere"):
       for (k, what) in [("Ctrl+K", "Search"), ("J / K", "The next or the previous story"),
-                        ("R", "Refresh the feed or the discussion"), ("U", "Only unread stories"),
+                        ("R", "Refresh the feed or the discussion"), ("U", "Only unread stories"), ("M", "Mark every story of the list read"),
                         ("S", "Save or unsave the open story"), ("O", "Open the article"),
                         ("Ctrl+Z", "Undo the last change to a story"), ("Esc", "Close Find, leave focus reading, go back")]:
         row([-1, 0]):
@@ -1972,6 +2142,7 @@ proc goTo(d: Dest) =
   if d == dest and lists[d].feed.first > 0:
     lists[d].feed.scrollTo(0)          # (the place chosen again: its top)
   if d != dest:
+    keptShown.clear()
     findOpen = false
     findBox = ""
     inc version
@@ -2017,9 +2188,9 @@ proc keys() =
   if ui.takesText or ui.mods * {CtrlPressed, AltPressed, GuiPressed} != {}: return
   if keyHit(KeyJ): nextStory(1)
   elif keyHit(KeyK): nextStory(-1)
-  elif keyHit(KeyU):
-    unreadOnly = not unreadOnly
-    inc version
+  elif keyHit(KeyU): setUnreadOnly(not unreadOnly)
+  elif keyHit(KeyM):
+    if isPublic(dest) or dest == dSearch: markListRead(dest)
   elif keyHit(KeyR):
     if current().kind == dkThread: loadReader(poRefresh)
     elif isPublic(dest): startFeed(dest, 0, poRefresh)
@@ -2105,7 +2276,7 @@ proc frame() =
         col: pane()
   of shRail, shWide:
     if sh == shWide and not focusRead:
-      row([-1, 340, 0, 0]):
+      row([-1, 320, 0, 0, 0]):
         row:
           discard icon(nfFire, accentColor(), 1.4)
           label(AppName, 1.25, bold = true)
@@ -2114,6 +2285,7 @@ proc frame() =
         if toolButton(nfRefresh, "Refresh (R)", size = 1.2):
           if isPublic(dest): startFeed(dest, 0, poRefresh)
         if toolButton(nfCog, "Settings", size = 1.2): push(Entry(kind: dkSettings))
+        accountButton()
       if topSearch.len > 0 and keyHit(KeyEnter):
         sText = topSearch
         topSearch = ""
@@ -2149,6 +2321,8 @@ proc frame() =
         col: listPage(true)
         col: detailPage(false)
   accountSheets()
+  accountMenu()
+  accountMoment()
   if snackbar() and undoWork != nil:
     undoWork()
     undoWork = nil
@@ -2160,7 +2334,8 @@ proc frame() =
 
 proc start() =
   let fx = getEnv("JAMRA_FIXTURES")
-  if fx.len > 0: useFixtures(fx)
+  if fx.len > 0:
+    useFixtures(fx)
   try:
     let d = openStore(dbPath)
     stateError = d.loadState(st)
@@ -2169,6 +2344,12 @@ proc start() =
     stateError = "The store could not be opened: " & e.msg
   st.prefs.normalize()
   session = Session(user: loadSecret(AppName, "hn-user"), cookie: loadSecret(AppName, "hn-session"))
+  if fx.len > 0:
+    # (on recorded data there is no site to sign in to: a member for the pictures, and a moment)
+    let who = getEnv("JAMRA_FIXTURE_MEMBER")
+    if who.len > 0: session = Session(user: who, cookie: "recorded")
+    let m = getEnv("JAMRA_FIXTURE_MOMENT")
+    if m.len > 0: moment = (parseInt(m), -1, (if who.len > 0: who else: "wren"))
   # an item or a profile to open, given as the first argument
   let args = appArguments()
   if args.len > 0:

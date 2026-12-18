@@ -86,6 +86,15 @@ block state:
   s.markRead(a, 10)
   s.markUnread(1)
   doAssert s.isSaved(1) and not s.isRead(1) and s.history == @[1]
+  # read, unread, and what came since
+  let b = Item(id: 2, title: "B", descendants: 4)
+  let c = Item(id: 3, title: "C", descendants: 1)
+  s.markRead(b, 20)
+  doAssert s.newComments(Item(id: 2, descendants: 9)) == 5 and s.newComments(c) == 0
+  let marked = s.markAllRead([a, b, c], 30)
+  doAssert marked == @[1, 3] and s.isRead(1) and s.isRead(3)
+  s.unmarkRead(marked, 30)
+  doAssert not s.isRead(1) and 1 in s.readAt and not s.isRead(3) and 3 notin s.readAt and s.isRead(2)
   s.muteDomains.add cleanRule(0, "https://www.news.example/story")
   doAssert s.muteDomains == @["news.example"] and s.muted(a)
   doAssert cleanRule(1, "@wren") == "wren" and cleanRule(1, "no spaces") == ""
@@ -100,6 +109,7 @@ block state:
   doAssert stateFromJson($s.toJson, t) == "" and t.prefs.appearance == 3 and t.prefs.background == "#101820"
   doAssert stateFromJson(text, t, downloads = false) == ""
   doAssert t.saved == @[1] and t.heads[1].title == "A" and t.downloads.len == 0 and 1 in t.unread
+  doAssert t.readComments[2] == 4
   var future = parseJson(text)
   future["version"] = %(StateVersion + 1)
   doAssert stateFromJson($future, t).len > 0 and t.saved == @[1]

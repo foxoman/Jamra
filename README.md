@@ -19,7 +19,9 @@ It is a rebuild, in Nim, of [Ember](https://github.com/FerroUI/Ember), FerroUI's
 ## What it does
 
 - **Feeds**: Front page, Latest, Best, Ask HN, Show HN, Jobs; more pages as you scroll; pull down
-  (or `R`) to refresh; **Unread** shows only what you have not opened; stories that could not be
+  (or `R`) to refresh. A story not read yet has a dot and a bold headline; a read one is gray and
+  shows the comments it got since ("+3"). **All / Unread** switches the list (a story you read
+  stays where it is until you refresh); the check marks all of it read, with Undo; stories that could not be
   loaded are counted and asked for again from the list's foot.
 - **Discussions**: ranked, newest or oldest; a reply's top line folds it (the count of replies under
   it shown); **Find** marks the matches and keeps the replies above each for context, **In context**
@@ -53,7 +55,8 @@ It is a rebuild, in Nim, of [Ember](https://github.com/FerroUI/Ember), FerroUI's
   mute rules by domain, author and title word; storage use and cleaning; the reading data copied out
   as JSON and pasted back.
 
-- **Account**: sign in to Hacker News, then reply to a story or a comment, vote up, and submit a
+- **Account**: Sign in is beside the page's tools (your initial once you are in, with Sign out in
+  its menu); signing in and out are shown for a moment over the page. Sign in to Hacker News, then reply to a story or a comment, vote up, and submit a
   story, from Jamra's own sheets.
 - **Links** open in Jamra (the system's web view) or in the browser: Settings, Open links.
 
@@ -72,7 +75,7 @@ client does: it posts the web site's own forms (`src/jamra/account.nim`). So:
 
 ## Keys
 
-`Ctrl+K` search · `J` / `K` next, previous story · `R` refresh · `U` unread only · `S` save ·
+`Ctrl+K` search · `J` / `K` next, previous story · `R` refresh · `U` unread only · `M` mark all read · `S` save ·
 `O` open the article · `Ctrl+F` find · `Enter` / `Shift+Enter` next, previous match ·
 `Ctrl+Enter` read in context · `F` focus reading · `Ctrl+Z` undo · `Esc` back
 
