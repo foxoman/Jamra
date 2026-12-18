@@ -33,11 +33,16 @@ It is a rebuild, in Nim, of [Ember](https://github.com/FerroUI/Ember), FerroUI's
 - **Profiles**: karma, age, biography, the five latest submissions, all stories or comments by the
   author, Mute in feeds.
 - **Search** (Algolia): stories, comments, Ask, Show, polls; by relevance or date; author,
-  discussion, points, comments, a period; recent searches; a pasted Hacker News link opens at once.
-- **Library**: Saved, History, Hidden, each with Find; Undo after saving or hiding.
+  discussion, points, comments, a period or a range of dates; recent searches; a pasted Hacker News link opens at once.
+- **Library**: Saved, History, Hidden, each with Find; Undo after saving or hiding. Swipe a story
+  left to save it, right to hide it (hold it, or right click, for its menu).
 - **Offline**: Download a discussion to keep it on the device; it is read with no network and
   cleaning never takes it. Everything shown says where it came from: fresh, a kept copy, an offline copy.
-- **Settings**: System, Light or Dark; six accents; type size and line spacing of the reading text;
+- **Sharing**: a story's or a reply's link through the system's share sheet (copied where there is
+  none). On Android, Hacker News links open in Jamra, and a link or words shared to it are opened
+  or searched for.
+- **Settings**: System, Light, Dark or a background of your own; six accents or one of your own;
+  preferences are previewed, then applied or discarded; type size and line spacing of the reading text;
   mute rules by domain, author and title word; storage use and cleaning; the reading data copied out
   as JSON and pasted back.
 
@@ -57,7 +62,7 @@ Nim 2.4.4 or newer and a C compiler.
 nimble install retroui
 nim c -r -d:release src/jamra.nim                      # run it
 nim c -r -d:release src/jamra.nim 8863                 # ... open an item (a number or its HN link)
-retroapk src/jamra.nim --name:Jamra --id:net.foxoman.jamra --permission:INTERNET    # Android
+sh tools/apk.sh                                        # Android: jamra.apk
 ```
 
 With a clone of retroui beside this folder (`../retroui`) that clone is used.
@@ -91,8 +96,7 @@ is shown, and said to be, when the network fails.
 
 ## Not yet
 
-Swiping a story to save or hide (the row's menu has both: hold it, or right click), a custom
-background color, a date range in search, and a build for the web.
+A build for the web.
 
 ## Credits
 

@@ -7,17 +7,17 @@
 ## A rebuild, in Nim, of Ember (https://github.com/FerroUI/Ember, MIT) -- see NOTICE.md.
 ##
 ##   nim c -r -d:release src/jamra.nim
-##   retroapk src/jamra.nim --name:Jamra --id:net.foxoman.jamra --permission:INTERNET
+##   sh tools/apk.sh        (Android)
 ##
 ## Developed by Sultan Al Isaiee @foxoman -- www.foxoman.net
 
 import std/[os, strutils, tables, sets, json, atomics]
-import retroui, retroui/[feed, mobile, htmlview, jobs, native]
+import retroui, retroui/[feed, mobile, htmlview, jobs, native, device, system]
 import jamra/[model, hnhtml, store, repo]
 
 const
   AppName = "Jamra"
-  AppVersion = "0.1.0"
+  AppVersion = "0.2.0"
 
 # ---- what the app keeps ---------------------------------------------------------------------------
 
@@ -128,6 +128,13 @@ var
   ruleText = ""
   rulesLoaded = false
   topSearch = ""
+  draft: Prefs                 # (preferences being tried in Settings: shown, not kept, until applied)
+  draftOn = false
+  accentBox, backBox = ""
+  hexNote = ""
+  sFrom, sTo = ""
+  onlyDownloads = false        # (Saved shows the discussions kept offline)
+  swipe: tuple[id, x, y, mode, dx, frame: int]   # (a story being swiped: mode 1 sideways, 2 not)
   focusOn = 0                  # (the box that takes the keys next: 1 the form, 2 a list's Find, 3 a discussion's)
 
 const
@@ -171,19 +178,30 @@ proc hexColor(h: string): Color =
 proc hexOf(c: Color): string =
   "#" & toHex(int(c.r), 2) & toHex(int(c.g), 2) & toHex(int(c.b), 2)
 
+proc prefs(): Prefs =
+  ## The preferences shown: those being tried in Settings, else the ones kept.
+  if draftOn: draft else: st.prefs
+
+proc luminance(c: Color): float =
+  (0.2126 * c.r.float + 0.7152 * c.g.float + 0.0722 * c.b.float) / 255
+
 proc applyTheme() =
   ## The Harmony look in the reader's colors: light, dark or as the system is, their accent.
-  let dark = case st.prefs.appearance
+  let p = prefs()
+  let back = hexColor(p.background)
+  let dark = case p.appearance
              of 1: false
              of 2: true
+             of 3: luminance(back) < 0.42
              else: systemDarkMode()
-  let key = $dark & st.prefs.accentHex & $st.prefs.textSize & $st.prefs.lineSpacing
+  let key = $dark & $p.appearance & p.background & p.accentHex & $p.textSize & $p.lineSpacing
   if key == themeKey: return
   themeKey = key
-  let acc = hexColor(st.prefs.accentHex)
-  ui.theme = schemeOf(
-    if dark: SchemeColors(accent: acc, paper: color(0x1E, 0x1D, 0x1C), ink: color(0xF3, 0xF0, 0xEB), dark: true)
-    else: SchemeColors(accent: acc, paper: color(0xF4, 0xF2, 0xEE), ink: color(0x1D, 0x1B, 0x19), dark: false))
+  let acc = hexColor(p.accentHex)
+  var sc = if dark: SchemeColors(accent: acc, paper: color(0x1E, 0x1D, 0x1C), ink: color(0xF3, 0xF0, 0xEB), dark: true)
+           else: SchemeColors(accent: acc, paper: color(0xF4, 0xF2, 0xEE), ink: color(0x1D, 0x1B, 0x19), dark: false)
+  if p.appearance == 3: sc.paper = back
+  ui.theme = schemeOf(sc)
   inc themeAt
   ui.redraw = true
 
@@ -194,7 +212,7 @@ proc htmlColors(): HtmlColors =
              mark: hexOf(mixColor(t.window, accentColor(), 0.45)), markText: hexOf(t.text),
              codeBack: hexOf(mixColor(t.window, t.text, 0.08)))
 
-proc readPx(): int = BaseReadPx * st.prefs.textSize div 100
+proc readPx(): int = BaseReadPx * prefs().textSize div 100
 
 # ---- messages, undo -------------------------------------------------------------------------------
 
@@ -205,6 +223,10 @@ proc say(msg: string; undo: proc () {.closure.} = nil) =
 proc copyText(text, what: string) =
   putClipboardText(text)
   say(what & " copied")
+
+proc shareLink(title, url: string) =
+  ## The system's share sheet; where there is none, the link is copied.
+  if not share(text = title, url = url, title = title): copyText(url, "Link")
 
 # ---- the story lists ------------------------------------------------------------------------------
 
@@ -313,7 +335,12 @@ proc takeSearch() =
 
 proc libraryIds(d: Dest): seq[int] =
   case d
-  of dSaved: st.saved
+  of dSaved:
+    if onlyDownloads:
+      var ids: seq[int]
+      for id in st.downloads.keys: ids.add id
+      ids
+    else: st.saved
   of dHistory: st.history
   of dHidden: st.hidden
   else: @[]
@@ -471,6 +498,12 @@ proc submitSearch(text: string) =
         sError = "Points and comments are whole numbers."
         sMore = true
         return
+  q.fromTime = parseDay(sFrom)
+  q.toTime = parseDay(sTo, endOfDay = true)
+  if q.fromTime < 0 or q.toTime < 0 or (q.toTime > 0 and q.fromTime > q.toTime):
+    sError = "Dates are written 2026-03-09 (UTC), the first not after the last."
+    sMore = true
+    return
   if q.text.len == 0 and q.author.len == 0 and q.story == 0:
     sError = "Type what to search for."
     return
@@ -555,7 +588,7 @@ proc storyActions(it: Item): seq[string] =
              if st.isHidden(it.id): "Restore" else: "Hide",
              if st.isRead(it.id): "Mark unread" else: "Mark read",
              if it.id in st.downloads: "Stop keeping offline" else: "Download for offline reading",
-             "Copy Hacker News link"]
+             "Copy Hacker News link", "Share"]
 
 proc doStoryAction(it: Item; a: int) =
   case a
@@ -565,7 +598,46 @@ proc doStoryAction(it: Item; a: int) =
   of 3:
     if it.id in st.downloads: releaseOffline(it.id) else: startDownload(it)
   of 4: copyText(hnItemLink(it.id), "Link")
+  of 5: shareLink(it.title, (if it.url.len > 0: it.url else: hnItemLink(it.id)))
   else: discard
+
+proc rowSwipe(id: int; r: Rect; saved, hidden: bool): int =
+  ## A story swiped sideways, as Ember has it: to the left Save (or Unsave), to the right Hide (or
+  ## Restore) -- the action named in a band that follows the finger, a check once it is far
+  ## enough; let go there it is done (0 save, 1 hide), dragged back it is not. -1 meanwhile.
+  result = -1
+  if ui.pressed and mouseIn(r) and ui.popup == 0:
+    swipe = (id, ui.mx, ui.my, 0, 0, 0)
+  if swipe.id != id: return
+  let far = dp(84)
+  if ui.mouseDown:
+    let dx = ui.mx - swipe.x
+    let dy = ui.my - swipe.y
+    if swipe.mode == 0 and max(abs(dx), abs(dy)) > dp(10):
+      swipe.mode = if abs(dx) > 2 * abs(dy): 1 else: 2
+    if swipe.mode == 1:
+      ui.dragsActive = true             # (the list does not scroll under it)
+      swipe.dx = dx
+      let w = min(abs(dx), r.w)
+      let done = abs(dx) >= far
+      let what = if dx < 0: (if saved: "Unsave" else: "Save") else: (if hidden: "Restore" else: "Hide")
+      let c = if dx < 0: accentColor() else: mixColor(ui.theme.window, ui.theme.text, 0.55)
+      let band = if dx < 0: rect(r.x + r.w - w, r.y, w, r.h) else: rect(r.x, r.y, w, r.h)
+      pushClip(band)
+      fill(band, if done: c else: mixColor(ui.theme.window, c, 0.55))
+      let tw = textWidth(what, style(bold = true))
+      let tx = if dx < 0: r.x + r.w - tw - dp(16) else: r.x + dp(16) + (if done: dp(22) else: 0)
+      text(tx, r.y + (r.h - FontH) div 2, what, color(255, 255, 255), style(bold = true))
+      popClip()
+      ui.redraw = true
+  else:
+    if swipe.mode == 1:
+      swipe.frame = ui.frameNo          # (this release is no tap on the row)
+      if abs(swipe.dx) >= far:
+        result = if swipe.dx < 0: 0 else: 1
+        haptic(hSuccess)
+    swipe.id = 0
+    swipe.mode = 0
 
 proc storyRow(it: Item; chosen: bool) =
   ## A story in a list: where it is from, its headline, who and when, points and replies.
@@ -574,7 +646,7 @@ proc storyRow(it: Item; chosen: bool) =
   let y0 = layoutY()
   let read = st.isRead(it.id)
   let ink = if read: secondaryText() else: ui.theme.text
-  if st.prefs.compactRows:
+  if prefs().compactRows:
     label(it.title, bold = not read, color = ink)
     row([-1, 0, 0]):
       label(t.source & " · " & t.left, 0.85, color = secondaryText())
@@ -641,6 +713,14 @@ proc listHeader(d: Dest; showTools: bool) =
     if showTools:
       if toolButton(nfCog, "Settings", size = 1.2): push(Entry(kind: dkSettings))
     else: space(0)
+  if d == dSaved:
+    row:
+      if toolButton("All saved", down = not onlyDownloads) and onlyDownloads:
+        onlyDownloads = false
+        inc version
+      if toolButton("Downloaded", "The discussions kept on this device", down = onlyDownloads) and not onlyDownloads:
+        onlyDownloads = true
+        inc version
   if isLibrary(d) and findOpen:
     if focusOn == 2:
       focusOn = 0
@@ -658,7 +738,8 @@ proc storyList(d: Dest; showTools: bool) =
   refreshShown(d)
   listHeader(d, showTools)
   L.feed.empty =
-    if d == dSaved: "Nothing saved yet. Save a story from its menu to find it here."
+    if d == dSaved and onlyDownloads: "No discussion is kept offline yet. Download one from its menu."
+    elif d == dSaved: "Nothing saved yet. Swipe a story left, or save it from its menu."
     elif d == dHistory: "Stories you open are listed here."
     elif d == dHidden: "Stories you hide are listed here."
     elif d == dSearch: "No results."
@@ -682,9 +763,13 @@ proc storyList(d: Dest; showTools: bool) =
     let y0 = layoutY()
     withId(it.id):
       storyRow(it, it.id == reader.id and current().kind == dkThread)
-      let a = liftMenu(rect(x0, y0, layoutWidth(), layoutY() - y0), "story", storyActions(it))
+      let whole = rect(x0, y0, layoutWidth(), layoutY() - y0)
+      let a = liftMenu(whole, "story", storyActions(it))
       if a >= 0: doStoryAction(it, a)
-  if L.feed.tapped >= 0 and L.feed.tapped < n: openFromList(d, L.items[L.shown[L.feed.tapped]])
+      let sw = rowSwipe(it.id, whole, st.isSaved(it.id), st.isHidden(it.id))
+      if sw >= 0: doStoryAction(it, sw)
+  if L.feed.tapped >= 0 and L.feed.tapped < n and swipe.mode != 1 and ui.frameNo - swipe.frame > 1:
+    openFromList(d, L.items[L.shown[L.feed.tapped]])
   if L.feed.refresh and isPublic(d): startFeed(d, 0, poRefresh)
   if L.feed.retry:
     if isPublic(d): startFeed(d, 0, poRefresh) elif d == dSearch: startSearch(0, poRefresh)
@@ -740,6 +825,8 @@ proc searchPage(showTools: bool) =
       field("&Discussion:"): edit(sStory, hint = "An item's number or link")
       field("&Points from:"): edit(sPoints, w = 90)
       field("&Comments from:"): edit(sComments, w = 90)
+      field("Dates &from:"): edit(sFrom, w = 130, hint = "2026-01-31")
+      field("Dates &to:"): edit(sTo, w = 130, hint = "2026-12-31")
   if sError.len > 0: noticeCard(nfBan, "Not searched", sError, bkWarning)
   row:
     if button("&Search", isDefault = true, accent = true): submitSearch(sText)
@@ -773,7 +860,10 @@ proc morePage() =
       if tableRow("Saved for later", glyph = nfBookmark, accessory = taChevron, count = $st.saved.len).clicked: dest = dSaved
       if tableRow("History", glyph = nfHistory, accessory = taChevron, count = $st.readAt.len).clicked: dest = dHistory
       if tableRow("Hidden stories", glyph = nfEyeSlash, accessory = taChevron, count = $st.hidden.len).clicked: dest = dHidden
-      discard tableRow("Kept offline", glyph = nfCloudDownload, count = $st.downloads.len)
+      if tableRow("Downloaded", glyph = nfCloudDownload, accessory = taChevron, count = $st.downloads.len).clicked:
+        onlyDownloads = true
+        inc version
+        dest = dSaved
     tableGroup("Reader"):
       if tableRow("Settings", glyph = nfCog, accessory = taChevron).clicked: push(Entry(kind: dkSettings))
       if tableRow("Keyboard shortcuts", glyph = nfKeyboard, accessory = taChevron).clicked: push(Entry(kind: dkKeys))
@@ -939,7 +1029,7 @@ proc htmlFor(id, part: int; blocks: openArray[Block]): lent string =
     r.htmls.clear()
   let key = id * 64 + part
   if key notin r.htmls:
-    r.htmls[key] = toHtml(blocks, htmlColors(), readPx(), st.prefs.lineSpacing, r.needle)
+    r.htmls[key] = toHtml(blocks, htmlColors(), readPx(), prefs().lineSpacing, r.needle)
   r.htmls[key]
 
 var codeLines: Table[int, seq[string]]
@@ -1009,7 +1099,7 @@ proc storyHead() =
     row:
       if it.url.len > 0 and button("Read article", nfExternalLink): openLink(it.url)
       if toolButton(nfCopy, "Copy the discussion's link", size = 1.2): copyText(hnItemLink(it.id), "Link")
-      let a = menuButton("More", ["Vote on HN", "Reply on HN", "Search this discussion", "-",
+      let a = menuButton("More", ["Vote on HN", "Reply on HN", "Search this discussion", "Share",
                                   (if st.isHidden(it.id): "Restore" else: "Hide"),
                                   (if st.isRead(it.id): "Mark unread" else: "Mark read")])
       case a
@@ -1021,6 +1111,7 @@ proc storyHead() =
         dest = dSearch
         lists[dSearch].asked = false
         if onePane(): discard goBack()
+      of 3: shareLink(it.title, (if it.url.len > 0: it.url else: hnItemLink(it.id)))
       of 4: toggleHidden(it)
       of 5: toggleRead(it)
       else: discard
@@ -1119,6 +1210,7 @@ proc replyMenu() =
       if menuItem("Back to the story"): r.feed.scrollTo(0)
       if menuItem("Copy text"): copyText(docOf(it.id).plainText, "Text")
       if menuItem("Copy Hacker News link"): copyText(hnItemLink(it.id), "Link")
+      if menuItem("Share"): shareLink("A comment by " & it.by, hnItemLink(it.id))
       if menuItem("Open on Hacker News"): discard openUrl(hnItemLink(it.id))
       if menuItem("Reply on HN"): discard openUrl(HnBase & "reply?id=" & $it.id)
 
@@ -1199,6 +1291,7 @@ proc readerPage(compact: bool) =
               loadReader()
           if r.thread.failed.len > 0 and button("Retry unavailable replies", enabled = not r.loading):
             loadReader(poRefresh)
+          if dest != dMore and lists[dest].shown.len > 1 and button("Next story", nfArrowDown): nextStory(1)
         space(dp(24))
     if r.feed.refresh or r.feed.retry: loadReader(poRefresh)
     # a row's top line folds or unfolds it
@@ -1245,7 +1338,7 @@ proc profilePage() =
       if u.about.len > 0:
         if p.aboutAt != themeAt:
           p.aboutAt = themeAt
-          p.about = toHtml(parseHtml(u.about).blocks, htmlColors(), readPx(), st.prefs.lineSpacing)
+          p.about = toHtml(parseHtml(u.about).blocks, htmlColors(), readPx(), prefs().lineSpacing)
         let ev = htmlBlock(p.about)
         if ev.link.len > 0: openLink(ev.link)
       row:
@@ -1321,12 +1414,38 @@ proc settingsPage() =
     if stateError.len > 0:
       noticeCard(nfShield, "Reading data was not read", stateError &
                  " Nothing is written over it until a backup is imported.", bkWarning)
-    var p = st.prefs
+    var p = prefs()
     tableGroup("Appearance"):
-      settingChoice("Colors", ["System", "Light", "Dark"], p.appearance)
-      var acc = max(0, AccentNames.find(p.accent))
-      if settingCombo("Accent", AccentNames, acc): p.accent = AccentNames[acc]
+      settingChoice("Colors", ["System", "Light", "Dark", "Custom"], p.appearance)
+      var acc = AccentNames.find(p.accent)
+      var pick = if acc < 0: AccentNames.len else: acc
+      if settingCombo("Accent", ["Amber", "Rust", "Moss", "Teal", "Indigo", "Plum", "Custom"], pick):
+        if pick < AccentNames.len: p.accent = AccentNames[pick]
+        elif acc >= 0: p.accent = AccentHex[acc]
       settingToggle("Compact story rows", p.compactRows, "The source, author and age on one line")
+    if p.appearance == 3 or p.accent notin AccentNames:
+      # colors of the reader's own: typed, then previewed
+      form(120):
+        if p.accent notin AccentNames:
+          field("Accent:"):
+            row([110, 0]):
+              edit(accentBox, hint = p.accent, maxLen = 7, invalid = accentBox.len > 0 and not validHex(accentBox))
+              (let sw = place(dp(44), dp(22)); roundRect(sw, 6.0, hexColor(p.accentHex)); box(sw, mixColor(ui.theme.window, ui.theme.text, 0.3)))
+        if p.appearance == 3:
+          field("Background:"):
+            row([110, 0]):
+              edit(backBox, hint = p.background, maxLen = 7, invalid = backBox.len > 0 and not validHex(backBox))
+              (let sw = place(dp(44), dp(22)); roundRect(sw, 6.0, hexColor(p.background)); box(sw, mixColor(ui.theme.window, ui.theme.text, 0.3)))
+        field(""):
+          if button("Preview colors"):
+            hexNote = ""
+            if accentBox.len > 0:
+              if validHex(accentBox): p.accent = accentBox.toUpperAscii
+              else: hexNote = "A color is written #RRGGBB, as #C4501B."
+            if backBox.len > 0:
+              if validHex(backBox): p.background = backBox.toUpperAscii
+              else: hexNote = "A color is written #RRGGBB, as #F4F2EE."
+      if hexNote.len > 0: label(hexNote, 0.9, color = badColor())
     tableGroup("Reading text", "Applies to stories, replies and biographies, not to the lists."):
       case settingButtons("Presets", ["Compact", "Comfortable", "Large", "Extra large"])
       of 1: (p.textSize, p.lineSpacing) = (90, 135)
@@ -1336,12 +1455,28 @@ proc settingsPage() =
       else: discard
       settingSlider("Type size", p.textSize, 80, 160, suffix = "%")
       settingSlider("Line spacing", p.lineSpacing, 110, 190, suffix = "%")
-      if tableButton("Reset theme and type"): p = Prefs(appearance: 0, accent: "Amber", textSize: 100,
-          lineSpacing: 150, compactRows: p.compactRows, cacheTarget: p.cacheTarget)
-    if p != st.prefs:
-      st.prefs = p
-      st.prefs.normalize()
-      touchState()
+      if tableButton("Reset theme and type"):
+        let d = defaultPrefs()
+        (p.appearance, p.accent, p.background, p.textSize, p.lineSpacing) =
+          (d.appearance, d.accent, d.background, d.textSize, d.lineSpacing)
+        accentBox = ""
+        backBox = ""
+    if p != prefs():
+      p.normalize()
+      draft = p
+      draftOn = draft != st.prefs
+    if draftOn:
+      noticeCard(nfPaintBrush, "A preview", "These preferences are shown, not kept, until you apply them.", bkInfo)
+    row:
+      if button("Apply preferences", enabled = draftOn, accent = draftOn):
+        st.prefs = draft
+        draftOn = false
+        touchState()
+        say("Preferences applied")
+      if button("Discard preference edits", enabled = draftOn):
+        draftOn = false
+        accentBox = ""
+        backBox = ""
     tableGroup("Muted in feeds", "A domain mutes its subdomains too; paste an article's link to mute its site."):
       segmented(["Domains", "Authors", "Title keywords"], ruleKind)
     var before = ruleDraft[ruleKind]
@@ -1368,9 +1503,10 @@ proc settingsPage() =
       if tableButton("Clean temporary cache"): (askClear, askOpen) = (1, true)
       if tableButton("Clear cached content", destructive = true): (askClear, askOpen) = (2, true)
       if tableButton("Clear reading history", destructive = true): (askClear, askOpen) = (3, true)
-    if p.cacheTarget != st.prefs.cacheTarget:
-      st.prefs.cacheTarget = p.cacheTarget
-      touchState()
+    if p.cacheTarget != prefs().cacheTarget:
+      draft = prefs()
+      draft.cacheTarget = p.cacheTarget
+      draftOn = draft != st.prefs
     tableGroup("Reading data", "Saved, read and hidden stories, filters and preferences as JSON. " &
                "Downloads stay with the device: a backup does not carry them."):
       if tableButton("Copy backup"):
@@ -1569,8 +1705,28 @@ proc saveNow(wait: bool) =
 
 const PhoneTabs = [dFront, dLatest, dSearch, dSaved, dMore]
 
+proc takeOutside() =
+  ## A Hacker News link the app was opened with, or a text another app shared with it.
+  let l = takeLink()
+  if l.len > 0: openLink(l)
+  let sh = sharedIn()
+  if sh.text.len > 0:
+    var found = false
+    for w in sh.text.splitWhitespace:
+      let h = parseHnLink(w)
+      if h.kind != lkNone and not found:
+        found = true
+        if h.kind == lkItem: openItem(h.id) else: openUser(h.user)
+    if not found:
+      # (an article's address, or words: is it on Hacker News?)
+      sText = sh.text.strip
+      if sText.len > MaxSearchText: sText.setLen(MaxSearchText)
+      sKind = 0
+      submitSearch(sText)
+
 proc frame() =
   applyTheme()
+  takeOutside()
   takeDownload()
   let sh = shape()
   var tab = max(0, PhoneTabs.find(dest))

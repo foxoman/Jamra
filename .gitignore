@@ -1,5 +1,7 @@
 jamra
 /jamra.exe
+*.apk
+src/jamra-symbols/
 nimcache/
 shots/
 *.db

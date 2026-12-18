@@ -27,6 +27,9 @@ block links:
   doAssert ageText(100, 100 + 7200) == "2h ago"
   doAssert "author_wren" in searchUrl(SearchQuery(author: "wren"))
   doAssert "numericFilters=points%3E%3D10" in searchUrl(SearchQuery(text: "x", minPoints: 10))
+  doAssert parseDay("1970-01-02") == 86400 and parseDay("1970-1-1", true) == 86399
+  doAssert parseDay("") == 0 and parseDay("yesterday") == -1
+  doAssert "created_at_i%3C%3D86399" in searchUrl(SearchQuery(text: "x", toTime: 86399))
 
 block html:
   let d = parseHtml("One <i>two</i> &amp; three<p>&gt; quoted<p><pre><code>a &lt; b\n  c</code></pre>" &
@@ -68,6 +71,10 @@ block state:
   doAssert s.recent.len == MaxRecent and s.recent[0] == "q24"
   let text = $s.toJson
   var t = initState()
+  doAssert stateFromJson(text, t, downloads = false) == ""
+  s.prefs.appearance = 3
+  s.prefs.background = "#101820"
+  doAssert stateFromJson($s.toJson, t) == "" and t.prefs.appearance == 3 and t.prefs.background == "#101820"
   doAssert stateFromJson(text, t, downloads = false) == ""
   doAssert t.saved == @[1] and t.heads[1].title == "A" and t.downloads.len == 0 and 1 in t.unread
   var future = parseJson(text)
