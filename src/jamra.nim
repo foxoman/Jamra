@@ -17,7 +17,7 @@ import jamra/[model, hnhtml, store, repo, account, preview]
 
 const
   AppName = "Jamra"
-  AppVersion = "0.7.0"
+  AppVersion = "0.7.1"
 
 # ---- what the app keeps ---------------------------------------------------------------------------
 
@@ -103,6 +103,8 @@ var
   keptShown: HashSet[int]      # (read while Unread is on: they stay in the list until it is refreshed)
   listSel = 0                  # (All, Unread: the list's switch)
   trail: seq[Entry]            # (the pages opened in the detail pane; the last is shown)
+  toOpen: seq[Entry]           # (pages asked for while a page was being drawn: opened as the next frame starts)
+  toGoBack = 0
   reader: Reader
   profile: Profile
   focusRead = false
@@ -454,6 +456,12 @@ proc showEntry(e: Entry) =
   else: discard
 
 proc push(e: Entry) =
+  ## Opens a page in the detail pane -- as the next frame starts: a page is never changed under
+  ## the code that is drawing it (a link tapped in a reply opens another discussion).
+  toOpen.add e
+  ui.redraw = true
+
+proc pushNow(e: Entry) =
   if trail.len > 0 and trail[^1] == e: return
   # (settings and the keys are places, not history: one of each)
   if e.kind in {dkSettings, dkKeys}:
@@ -483,6 +491,25 @@ proc goBack(): bool =
   ui.redraw = true
   true
 
+proc backLater() =
+  ## Back, from inside a page: done as the next frame starts.
+  inc toGoBack
+  ui.redraw = true
+
+proc applyNavigation() =
+  while toGoBack > 0:
+    dec toGoBack
+    discard goBack()
+  if toOpen.len > 0:
+    let all = toOpen
+    toOpen.setLen 0
+    for e in all: pushNow(e)
+
+proc webHere(): bool =
+  ## This system can show a web page inside the app: Android's and iOS's own web view (reached
+  ## through the system), or an engine the kit found on a desktop.
+  useSystemWebView or "system" in webEngineNames()
+
 proc openLink(url: string) =
   ## A link in a text: Hacker News's own items and profiles open here, the rest in the browser.
   let safe = safeLink(url)
@@ -495,7 +522,7 @@ proc openLink(url: string) =
   of lkUser: openUser(h.user)
   of lkNone:
     # (Hacker News's own pages always in Jamra; the rest as the reader chose)
-    if (prefs().openLinks == 0 or domainOf(safe) == "news.ycombinator.com") and "system" in webEngineNames():
+    if (prefs().openLinks == 0 or domainOf(safe) == "news.ycombinator.com") and webHere():
       webTitle = ""
       push(Entry(kind: dkWeb, user: safe))
     elif not openUrl(safe): copyText(safe, "Link")
@@ -1559,7 +1586,7 @@ proc storyHead() =
         sMore = true
         dest = dSearch
         lists[dSearch].asked = false
-        if onePane(): discard goBack()
+        if onePane(): backLater()
       of 3: shareLink(it.title, (if it.url.len > 0: it.url else: hnItemLink(it.id)))
       of 4: toggleHidden(it)
       of 5: toggleRead(it)
@@ -1693,7 +1720,7 @@ proc readerBar(compact: bool) =
   template r: untyped = reader
   let story = if r.has: r.thread.root else: Item(id: r.id)
   row([0, -1, 0, 0, 0, 0, 0]):
-    if toolButton(nfArrowLeft, "Back (Esc)", size = 1.2): discard goBack()
+    if toolButton(nfArrowLeft, "Back (Esc)", size = 1.2): backLater()
     col:
       if r.has:
         label(r.counts, 0.8, color = secondaryText())
@@ -1763,7 +1790,8 @@ proc readerPage(compact: bool) =
     r.feed.empty = ""
     for i in feed(count, r.feed, key = "thread", rowH = 120):
       if i == 0: storyHead()
-      elif i <= n: replyRow(r.rows[i - 1], i - 1)
+      elif i <= n:
+        if i - 1 < r.rows.len: replyRow(r.rows[i - 1], i - 1)   # (the rows may have been made again above)
       else:
         label(r.footer, 0.85, color = secondaryText())
         row:
@@ -1777,7 +1805,7 @@ proc readerPage(compact: bool) =
         space(dp(24))
     if r.feed.refresh or r.feed.retry: loadReader(poRefresh)
     # a row's top line folds or unfolds it
-    if r.feed.tapped >= 1 and r.feed.tapped <= n and r.needle.len == 0 and not r.newOnly:
+    if r.feed.tapped >= 1 and r.feed.tapped <= min(n, r.rows.len) and r.needle.len == 0 and not r.newOnly:
       toggleFold(r.rows[r.feed.tapped - 1].id)
   if focusRead or ui.w > dp(1500):
     column(maxW = 760): rows()
@@ -1798,7 +1826,7 @@ proc profilePage() =
     p.has = true
     p.job = nil
   row:
-    if toolButton(nfArrowLeft, "Back (Esc)", size = 1.2): discard goBack()
+    if toolButton(nfArrowLeft, "Back (Esc)", size = 1.2): backLater()
     label(p.name, bold = true)
   scrollPage("profile"):
     if not p.has:
@@ -1810,7 +1838,7 @@ proc profilePage() =
           sText = "@" & p.name
           dest = dSearch
           lists[dSearch].asked = false
-          discard goBack()
+          backLater()
           focusOn = 1
     else:
       let u {.cursor.} = p.page.user
@@ -1882,7 +1910,7 @@ proc runStore(what: int) =
 
 proc settingsPage() =
   row:
-    if toolButton(nfArrowLeft, "Back (Esc)", size = 1.2): discard goBack()
+    if toolButton(nfArrowLeft, "Back (Esc)", size = 1.2): backLater()
     label("Settings", bold = true)
   loadRules()
   if storage != nil and storage.ended:
@@ -1908,7 +1936,7 @@ proc settingsPage() =
       settingToggle("Link previews", p.linkPreviews,
                     "A card for the links in a reply. Each linked site is asked for its title and picture")
       settingChoice("Open links", ["In Jamra", "In the browser"], p.openLinks,
-                    (if "system" in webEngineNames(): "" else: "This system has no web view: links open in the browser"))
+                    (if webHere(): "" else: "This system has no web view: links open in the browser"))
     if p.appearance == 3 or p.accent notin AccentNames:
       # colors of the reader's own: typed, then previewed
       form(120):
@@ -2063,7 +2091,7 @@ proc settingsPage() =
 
 proc keysPage() =
   row:
-    if toolButton(nfArrowLeft, "Back (Esc)", size = 1.2): discard goBack()
+    if toolButton(nfArrowLeft, "Back (Esc)", size = 1.2): backLater()
     label("Keyboard shortcuts", bold = true)
   scrollPage("keys"):
     tableGroup("Anywhere"):
@@ -2087,7 +2115,7 @@ proc keysPage() =
 proc webPage() =
   let url = current().user
   row([0, -1, 0, 0]):
-    if toolButton(nfArrowLeft, "Back (Esc)", size = 1.2): discard goBack()
+    if toolButton(nfArrowLeft, "Back (Esc)", size = 1.2): backLater()
     col:
       label(ellipsize((if webTitle.len > 0: webTitle else: domainOf(url)), max(dp(60), available() - dp(8)),
                       style(bold = true)), bold = true)
@@ -2104,7 +2132,7 @@ proc webPage() =
   if ev.loading != webBusy:
     webBusy = ev.loading
     ui.redraw = true
-  if ev.back: discard goBack()
+  if ev.back: backLater()
 
 # ---- the window -----------------------------------------------------------------------------------
 
@@ -2243,6 +2271,7 @@ proc takeOutside() =
       submitSearch(sText)
 
 proc frame() =
+  applyNavigation()
   applyTheme()
   takeOutside()
   takeDownload()

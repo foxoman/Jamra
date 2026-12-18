@@ -5,7 +5,7 @@
 # The APK is signed with retroapk's key (~/.retro/android): keep that folder, an update must be
 # signed with the same key to install over the one before.
 here="$(cd "$(dirname "$0")/.." && pwd)"
-cd "$here" && retroapk src/jamra.nim --name:Jamra --id:net.foxoman.jamra --version:0.7.0 --code:9 \
+cd "$here" && retroapk src/jamra.nim --name:Jamra --id:net.foxoman.jamra --version:0.7.1 --code:10 \
   --icon:assets/icon.png --icon-fg:assets/icon-fg.png --icon-bg:#1E1D1C \
   --permission:INTERNET --share-target:text/plain \
   --links:https://news.ycombinator.com/item,https://news.ycombinator.com/user \
