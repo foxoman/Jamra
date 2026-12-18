@@ -17,7 +17,7 @@ import jamra/[model, hnhtml, store, repo]
 
 const
   AppName = "Jamra"
-  AppVersion = "0.2.0"
+  AppVersion = "0.2.1"
 
 # ---- what the app keeps ---------------------------------------------------------------------------
 
@@ -1831,6 +1831,12 @@ proc start() =
 setLook(lookHarmony)
 autoFocus = false
 start()
-app AppName, 1440, 940, version = AppVersion, id = "net.foxoman.jamra":
-  frame()
+# (the app's own frame loop, with no `captionBar`: a flat app has no title bar of the kit's on a
+# phone or a tablet -- the page starts under the system's status bar; a desktop keeps its own)
+openApp(AppName, 1440, 940, version = AppVersion, id = "net.foxoman.jamra")
+while beginFrame():
+  if not stoppedScreen(): frame()
+  endFrame()
+  appFrameDone()
+closeApp()
 if dirty: saveNow(true)
