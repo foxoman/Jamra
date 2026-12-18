@@ -18,7 +18,7 @@ import jamra/[model, hnhtml, store, repo, account, preview, article, watch, lang
 
 const
   AppName = "Jamra"
-  AppVersion = "0.8.1"
+  AppVersion = "0.8.2"
 
 # ---- what the app keeps ---------------------------------------------------------------------------
 
@@ -167,6 +167,10 @@ var
   actJob: Job[string]          # (a reply, a vote or a story on its way)
   actKind = 0                  # (1 a reply, 2 a vote, 3 a story)
   webTitle = ""
+  webLogged = ""
+  webFrames = 0
+  reportOpen = false
+  reportText = ""
   followed: HashSet[int]       # (the stories whose new comments are told)
   watchJob: Job[seq[Notice]]
   watchedAt = 0
@@ -206,6 +210,55 @@ const
 proc feedKind(d: Dest): FeedKind = FeedKind(ord(d))
 proc isPublic(d: Dest): bool = d <= dJobs
 proc isLibrary(d: Dest): bool = d in {dSaved, dHistory, dHidden}
+
+# ---- what happened, kept for a report -------------------------------------------------------------
+#
+# A line a step, written to a file at once -- so the steps before a crash are there after it.
+# The file of the run before is kept beside it. Nothing of it leaves the device unless the
+# reader copies or shares the report (Settings > Diagnostics).
+
+let
+  logPath = dbPath.parentDir / "jamra-log.txt"
+  logBefore = dbPath.parentDir / "jamra-log-before.txt"
+var crumbsOn = true
+
+proc crumb(what: string) =
+  if not crumbsOn: return
+  try:
+    var f: File
+    if open(f, logPath, fmAppend):
+      f.writeLine(now().format("HH:mm:ss'.'fff") & "  " & what)
+      f.close()
+  except CatchableError: crumbsOn = false
+
+proc startLog() =
+  try:
+    createDir(logPath.parentDir)
+    if fileExists(logPath):
+      # (the run before: its last lines are what a report of a crash needs)
+      var lines = readFile(logPath).splitLines
+      if lines.len > 400: lines = lines[^400 .. ^1]
+      writeFile(logBefore, lines.join("\n"))
+    writeFile(logPath, "")
+  except CatchableError: crumbsOn = false
+  crumb(AppName & " " & AppVersion & " started, retroui " & RetroVersion)
+
+proc diagnostics(): string =
+  ## The report: the app, the device, what went wrong (the kit's fault log, Java's last error),
+  ## the steps of the run before and of this one.
+  result = AppName & " " & AppVersion & " · retroui " & RetroVersion & " · " & now().format("yyyy-MM-dd HH:mm") & "\n"
+  for (k, v) in deviceFacts(): result.add k & ": " & v & "\n"
+  result.add "web view: " & (if useSystemWebView: "the system's (Android)" else: webEngineNames().join(", ")) & "\n"
+  result.add "open links: " & ["in Jamra", "in the browser"][st.prefs.openLinks] & " · appearance " & $st.prefs.appearance & "\n"
+  let faults = peekFaults()
+  result.add "\n== Faults ==\n" & (if faults.len > 0: faults else: "(none logged)\n")
+  if javaError().len > 0: result.add "Java: " & javaError() & "\n"
+  result.add "\n== The run before ==\n"
+  try: result.add (if fileExists(logBefore): readFile(logBefore) else: "(none)")
+  except CatchableError: result.add "(could not be read)"
+  result.add "\n\n== This run ==\n"
+  try: result.add readFile(logPath)
+  except CatchableError: result.add "(could not be read)"
 
 proc touchState() =
   ## The reader's state changed: lists follow, and it is written soon.
@@ -270,12 +323,14 @@ proc applyTheme() =
   # (the colors are Jamra's own: if anything put others in their place -- the system's light
   # ones came back as a web page opened -- they are set again)
   if key == themeKey and ui.theme.window == themeWindow and ui.theme.text == themeText: return
+  let putBack = key == themeKey
   themeKey = key
   let acc = hexColor(p.accentHex)
   var sc = if dark: SchemeColors(accent: acc, paper: color(0x1E, 0x1D, 0x1C), ink: color(0xF3, 0xF0, 0xEB), dark: true)
            else: SchemeColors(accent: acc, paper: color(0xF4, 0xF2, 0xEE), ink: color(0x1D, 0x1B, 0x19), dark: false)
   if p.appearance == 3: sc.paper = back
   elif dark and p.trueBlack: sc.paper = color(0, 0, 0)
+  crumb("colors: dark " & $dark & ", appearance " & $p.appearance & (if putBack: " (put back: something had changed them)" else: ""))
   ui.theme = schemeOf(sc)
   themeWindow = ui.theme.window
   themeText = ui.theme.text
@@ -519,6 +574,7 @@ proc push(e: Entry) =
 
 proc pushNow(e: Entry) =
   if trail.len > 0 and trail[^1] == e: return
+  crumb("open " & $e.kind & " " & (if e.user.len > 0: e.user else: $e.id))
   # (settings and the keys are places, not history: one of each)
   if e.kind in {dkSettings, dkKeys}:
     var i = 0
@@ -536,8 +592,11 @@ proc goBack(): bool =
   ## The page before, in the detail pane: false when there was none.
   if trail.len == 0: return false
   if trail[^1].kind == dkWeb:
+    crumb("web: back")
     if webGoBack("article"): return true      # (the page before, in the web page shown)
+    crumb("web: closing")
     webClose("article")
+    crumb("web: closed")
   leaveReader()
   trail.setLen(trail.len - 1)
   focusRead = false
@@ -2360,6 +2419,22 @@ proc settingsPage() =
         themeKey = ""
         touchState()
     if importNote.len > 0: label(importNote, 0.9, color = (if importReady: goodColor() else: secondaryText()))
+    tableGroup("Diagnostics", "Jamra writes the steps it takes (pages opened, the web view's steps) to a file on " &
+               "this device, so that what led to a crash can be read after it. Nothing is sent unless you send it."):
+      if tableButton("Show the report"):
+        reportText = diagnostics()
+        reportOpen = true
+      if tableButton("Copy the report"):
+        putClipboardText(diagnostics())
+        say("Report copied")
+      if tableButton("Share the report"):
+        if not share(text = diagnostics(), title = "Jamra report"):
+          putClipboardText(diagnostics())
+          say("Report copied")
+    if reportOpen:
+      editArea(reportText, lines = 14, readOnly = true)
+      row:
+        if button("Hide"): reportOpen = false
     tableGroup("About"):
       discard tableRow(AppName & " " & AppVersion, subtitle = "A Hacker News reader made with Retro Nim UI " &
                        RetroVersion)
@@ -2425,10 +2500,21 @@ proc webPage() =
     if toolButton(nfExternalLink, "Open in the browser", size = 1.2): discard openUrl(url)
   busyBar(webBusy, name = "Loading")
   if current().kind != dkWeb: return             # (closed this frame)
+  if webLogged != url:
+    # (each step of a page's opening, written before it is taken: the last line says how far it came)
+    webLogged = url
+    webFrames = 0
+    crumb("web: asking the view for " & url & " in " & $remainingH() & " px, dark " & $(luminance(ui.theme.window) < 0.42))
   let ev {.cursor.} = webView(url, key = "article", engine = weSystem)
-  if ev.title != webTitle: webTitle = ev.title
+  inc webFrames
+  if webFrames in [1, 2, 10, 60]: crumb("web: frame " & $webFrames & " drawn, loading " & $ev.loading &
+                                         ", progress " & $ev.progress & (if javaError().len > 0: ", java " & javaError() else: ""))
+  if ev.title != webTitle:
+    webTitle = ev.title
+    crumb("web: title \"" & webTitle & "\"")
   if ev.loading != webBusy:
     webBusy = ev.loading
+    crumb("web: loading " & $webBusy)
     ui.redraw = true
   if ev.back: backLater()
 
@@ -2783,6 +2869,7 @@ proc backgroundCheck() {.nimcall, gcsafe.} =
     except CatchableError: discard
 
 proc start() =
+  startLog()
   let fx = getEnv("JAMRA_FIXTURES")
   if fx.len > 0:
     useFixtures(fx)

@@ -114,6 +114,13 @@ With a clone of retroui beside this folder (`../retroui`) that clone is used.
 The data is kept in `reader.sqlite3` in the system's folder for the app's data; `JAMRA_DATABASE`
 names another file.
 
+## When it crashes
+
+Settings > Diagnostics shows, copies or shares a report: the device, the kit's fault log, and the
+steps Jamra took in this run and in the one before (`jamra-log.txt` beside the database -- written
+a line at a time, so the steps before a crash are there after it). `sh tools/apk.sh --debuggable`
+builds an APK whose crash reports name the functions.
+
 ## Test
 
 ```sh
