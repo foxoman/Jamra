@@ -18,7 +18,7 @@ import jamra/[model, hnhtml, store, repo, account, preview, article, watch, lang
 
 const
   AppName = "Jamra"
-  AppVersion = "0.8.3"
+  AppVersion = "0.8.4"
 
 # ---- what the app keeps ---------------------------------------------------------------------------
 
@@ -2758,7 +2758,22 @@ proc takeOutside() =
       sKind = 0
       submitSearch(sText)
 
+var
+  wasPaused = false
+
+proc heartbeat(): float =
+  ## For the report: Jamra going to the background and coming back, so a freeze can be told from
+  ## an app that was only put away (an app at rest draws no frames: a wait between two says nothing).
+  result = epochTime()
+  if ui.paused != wasPaused:
+    wasPaused = ui.paused
+    crumb(if ui.paused: "to the background" else: "back to the front")
+
 proc frame() =
+  let began = heartbeat()
+  defer:
+    let took = epochTime() - began
+    if took > 1.0: crumb("a frame took " & $int(took * 1000) & " ms (page " & $current().kind & ", list " & $dest & ")")
   applyNavigation()
   applyTheme()
   takeOutside()
