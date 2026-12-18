@@ -18,7 +18,7 @@ import jamra/[model, hnhtml, store, repo, account, preview, article, watch, lang
 
 const
   AppName = "Jamra"
-  AppVersion = "0.8.4"
+  AppVersion = "0.8.5"
 
 # ---- what the app keeps ---------------------------------------------------------------------------
 
@@ -331,6 +331,12 @@ proc applyTheme() =
            else: SchemeColors(accent: acc, paper: color(0xF4, 0xF2, 0xEE), ink: color(0x1D, 0x1B, 0x19), dark: false)
   if p.appearance == 3: sc.paper = back
   elif dark and p.trueBlack: sc.paper = color(0, 0, 0)
+  # (said opaque outright: while a web page is shown on Android the app's picture is see-through
+  # and its alpha kept -- a color with none said was taken for clear there, and the window
+  # showed the white behind it under dark's light words)
+  sc.paper = withAlpha(sc.paper, 255)
+  sc.ink = withAlpha(sc.ink, 255)
+  sc.accent = withAlpha(sc.accent, 255)
   crumb("colors: dark " & $dark & ", appearance " & $p.appearance & (if putBack: " (put back: something had changed them)" else: ""))
   ui.theme = schemeOf(sc)
   themeWindow = ui.theme.window
@@ -2036,7 +2042,14 @@ proc readerBar(compact: bool) =
       if toolButton(nfCheckCircle, "Kept offline: stop keeping it", size = 1.2): releaseOffline(r.id)
     elif toolButton(nfDownload, "Download for offline reading", size = 1.2): startDownload(story)
     if isStory:
-      if toolButton(nfBookmark, "Save (S)", down = st.isSaved(r.id), size = 1.2): toggleSaved(story)
+      let saved = st.isSaved(r.id)
+      if toolButton(nfBookmark, (if saved: "Saved: tap to remove (S)" else: "Save for later (S)"), down = saved,
+                    size = 1.2): toggleSaved(story)
+      if saved:
+        # (kept: the button in the accent, a dot at its corner)
+        let b = ui.lastRect
+        roundRect(inset(b, dp(1)), float(b.h) / 2, withAlpha(accentColor(), 70))
+        disc(float(b.x + b.w - dp(6)), float(b.y + dp(6)), float(dp(4)), accentColor())
     else: space(0)
     if compact: space(0)
     elif toolButton(nfRefresh, "Refresh (R)", size = 1.2): loadReader(poRefresh)
@@ -2769,8 +2782,16 @@ proc heartbeat(): float =
     wasPaused = ui.paused
     crumb(if ui.paused: "to the background" else: "back to the front")
 
+proc paintWindow() =
+  ## The window's own color under everything, opaque: on Android a system view (a web page) lies
+  ## under the app's picture, which is see-through from the first one on -- what Jamra does not
+  ## paint there shows what is behind the app. The page's own place is cut clear by the kit as
+  ## the frame ends.
+  fill(rect(0, 0, ui.w, ui.h), withAlpha(ui.theme.window, 255))
+
 proc frame() =
   let began = heartbeat()
+  paintWindow()
   defer:
     let took = epochTime() - began
     if took > 1.0: crumb("a frame took " & $int(took * 1000) & " ms (page " & $current().kind & ", list " & $dest & ")")
