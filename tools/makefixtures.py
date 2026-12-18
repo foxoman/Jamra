@@ -114,4 +114,11 @@ put(ALG + "search?query=tools&tags=comment&hitsPerPage=30&page=0",
     dict(hits=[hit(201), hit(211)], nbHits=2, nbPages=1, page=0))
 put(ALG + "search?query=&tags=story%2Cauthor_wren&hitsPerPage=30&page=0",
     dict(hits=[hit(101), hit(105), hit(111)], nbHits=3, nbPages=1, page=0))
+def page(url, html):
+    with open(os.path.join(out, "page_" + re.sub(r"[^A-Za-z0-9.\-]", "_", url) + ".html"), "w", encoding="utf-8") as f:
+        f.write(html)
+page("https://slowweb.example/offline", """<html><head><title>Offline first</title>
+<meta property="og:title" content="Offline first: pages that are already there">
+<meta property="og:description" content="Why a page that loads once and stays is worth more than one that is always fresh, and how to build one.">
+<meta property="og:site_name" content="The Slow Web"></head><body></body></html>""")
 print("wrote", len(os.listdir(out)), "files to", out)

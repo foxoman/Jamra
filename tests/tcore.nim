@@ -2,7 +2,7 @@
 ## repository on recorded data.  nim c -r tests/tcore.nim
 import std/[os, strutils, tables, sets, json, atomics]
 import retroui/db
-import jamra/[model, hnhtml, store, repo]
+import jamra/[model, hnhtml, store, repo, preview]
 
 let fx = currentSourcePath().parentDir / "fixtures"
 let dbPath = getTempDir() / "jamra-test-" & $getCurrentProcessId() & ".db"
@@ -56,6 +56,29 @@ block html:
   discard parseHtml("<a href='x' <<< &#xZZ; &bogus; <p <pre>unclosed")   # (never raises)
   doAssert parseHtml("<svg><svg></svg>hidden</svg>shown").plainText == "shown"
 
+block previews:
+  let page = """<html><head><title>Plain &amp; simple</title>
+    <meta property="og:title" content="Tide tables &amp; open data">
+    <meta name="description" content="How   harbours
+      published the first open data.">
+    <meta property="og:image" content="/img/tide.jpg"><meta property="og:site_name" content="Harbour">
+    </head><body><meta property="og:title" content="not this"></body></html>"""
+  let p = parsePreview(page, "https://harbour.example/tides/")
+  doAssert p.ok and p.title == "Tide tables & open data" and p.text == "How harbours published the first open data."
+  doAssert p.image == "https://harbour.example/img/tide.jpg" and p.site == "Harbour · harbour.example"
+  doAssert parsePreview("<title>Only a title</title>", "https://a.example/").title == "Only a title"
+  doAssert not parsePreview("<p>nothing", "https://a.example/").ok
+  doAssert parsePreview("<meta property='og:title' content='x'><meta property='og:image' content='http://127.0.0.1/a.png'>",
+                        "https://a.example/").image == ""
+  doAssert parsePreview("<title>A film</title>", "https://www.youtube.com/watch?v=abc123XYZ_-").kind == pvVideo
+  doAssert "i.ytimg.com/vi/abc123XYZ_-/" in parsePreview("<title>A film</title>", "https://youtu.be/abc123XYZ_-").image
+  doAssert privateHost("localhost") and privateHost("192.168.1.4") and privateHost("10.0.0.1") and privateHost("printer")
+  doAssert privateHost("[::1]") and not privateHost("example.com") and not privateHost("8.8.8.8")
+  doAssert isImageLink("https://a.example/p/cat.JPG?x=1") and not isImageLink("https://a.example/cat.jpg.html")
+  doAssert linksOf(parseHtml("<a href='https://a.example/'>a</a> <a href='https://a.example/'>a</a> " &
+                             "<a href='https://b.example/'>b</a> <a href='https://c.example/'>c</a>")) ==
+           @["https://a.example/", "https://b.example/"]
+
 block state:
   var s = initState()
   let a = Item(id: 1, title: "A", by: "x", url: "https://sub.news.example/a")
@@ -108,6 +131,11 @@ block repository:
   doAssert sc.page.hits[0].kind == ikComment and sc.page.hits[0].storyId == 101
   # a download is held through cleaning, and read with no network
   var stop: Atomic[bool]
+  let hn = fetchPreview(dbPath, "https://news.ycombinator.com/item?id=102")
+  doAssert hn.ok and hn.kind == pvItem and hn.title.startsWith("Ask HN") and "286 points" in hn.text
+  doAssert fetchPreview(dbPath, "https://a.example/cat.png").kind == pvImage
+  doAssert not fetchPreview(dbPath, "http://192.168.0.1/admin").ok
+  doAssert not fetchPreview(dbPath, "javascript:alert(1)").ok
   let dl = downloadThread(dbPath, 101, addr stop)
   doAssert dl.complete and dl.kept == 6
   let d = openStore(dbPath)

@@ -26,6 +26,12 @@ It is a rebuild, in Nim, of [Ember](https://github.com/FerroUI/Ember), FerroUI's
   takes you to one in the whole thread; **New replies** since your last visit; polls with their
   shares; a reply's menu goes to its parent, the replies beside it, copies its text or link.
   Long threads load 120 items, then 200 more at a time; what is not loaded is counted, not hidden.
+- **Replies are bubbles**: a comment on the story in the card's color, an answer in a tint of the
+  accent (the story's author's stronger), each tied by a line to what it answers, with the
+  author's avatar.
+- **Link cards**: the links in a reply get a card -- the page's title, a line about it, its
+  picture; a film's still; a picture itself; a Hacker News item's title and points -- shimmering
+  while it comes. Each linked site is asked for it: Settings turns the cards off.
 - **Texts** are read into a document that can do nothing (`src/jamra/hnhtml.nim`): scripts, styles,
   frames, forms, SVG and MathML are left out, pictures are their alternative text, only `http` and
   `https` links with a host and no credentials can be opened. Hacker News's own links open in Jamra.
@@ -36,7 +42,8 @@ It is a rebuild, in Nim, of [Ember](https://github.com/FerroUI/Ember), FerroUI's
   discussion, points, comments, a period or a range of dates; recent searches; a pasted Hacker News link opens at once.
 - **Library**: Saved, History, Hidden, each with Find; Undo after saving or hiding. Swipe a story
   left to save it, right to hide it (hold it, or right click, for its menu).
-- **Offline**: Download a discussion to keep it on the device; it is read with no network and
+- **Offline**: Download a discussion to keep it on the device (its icon turns and counts the items
+  as they come); it is read with no network and
   cleaning never takes it. Everything shown says where it came from: fresh, a kept copy, an offline copy.
 - **Sharing**: a story's or a reply's link through the system's share sheet (copied where there is
   none). On Android, Hacker News links open in Jamra, and a link or words shared to it are opened
@@ -104,6 +111,7 @@ tools/shot.sh NAME 1280x860 "wait:1;click:@350,120"    # its picture, under Xvfb
 | `src/jamra/hnhtml.nim` | Hacker News's HTML into a safe document, and back as the HTML the kit lays out |
 | `src/jamra/store.nim` | the reader's state as versioned JSON; the SQLite cache; downloads' pins |
 | `src/jamra/account.nim` | signing in, replying, voting, submitting: the site's own forms, read then posted |
+| `src/jamra/preview.nim` | a link's card: the page's own title, words and picture, kept a week |
 | `src/jamra/repo.nim` | cache first, refresh, offline; eight requests at once; threads level by level |
 | `src/jamra.nim` | the window: every control is the kit's, drawn each frame; nothing waits in a frame |
 

@@ -11,13 +11,13 @@
 ##
 ## Developed by Sultan Al Isaiee @foxoman -- www.foxoman.net
 
-import std/[os, strutils, tables, sets, json, atomics]
-import retroui, retroui/[feed, mobile, htmlview, jobs, native, device, system, secrets]
-import jamra/[model, hnhtml, store, repo, account]
+import std/[os, strutils, tables, sets, json, atomics, math]
+import retroui, retroui/[feed, mobile, htmlview, jobs, native, device, system, secrets, motion, picture]
+import jamra/[model, hnhtml, store, repo, account, preview]
 
 const
   AppName = "Jamra"
-  AppVersion = "0.3.0"
+  AppVersion = "0.5.0"
 
 # ---- what the app keeps ---------------------------------------------------------------------------
 
@@ -49,6 +49,7 @@ type
   CRow = object
     id, depth, hiddenReplies: int
     folded, context: bool
+    more: uint32             # (bit L: at depth L a reply of the same parent comes further down)
   RowText = object
     source, left, points, replies, preview: string
   Reader = object
@@ -70,10 +71,15 @@ type
     docs: Table[int, Doc]
     htmls: Table[int, string]
     htmlsAt: int
+    links: Table[int, seq[string]]
     wrapOff: HashSet[int]
     codeSel: Table[int, int]
     counts, title, footer: string
     placed: bool
+  PvState = object
+    state: int               # 0 not asked for, 1 coming, 2 here, 3 none to show
+    pv: Preview
+    job: Job[Preview]
   Profile = object
     name: string
     job: Job[UserPage]
@@ -114,6 +120,8 @@ var
   dlJob: Job[DownloadResult]
   dlId = 0
   dlStop: Atomic[bool]
+  dlCount: Atomic[int]         # (the items it has got so far)
+  dlShown = (n: -1, text: "")
   # settings
   storage: Job[StorageUse]
   storageText = ""
@@ -149,6 +157,8 @@ var
   actJob: Job[string]          # (a reply, a vote or a story on its way)
   actKind = 0                  # (1 a reply, 2 a vote, 3 a story)
   webTitle = ""
+  previews: Table[string, PvState]   # (the links' cards, by address)
+  pvComing: seq[string]
   webBusy = false   # (a story being swiped: mode 1 sideways, 2 not)
   focusOn = 0                  # (the box that takes the keys next: 1 the form, 2 a list's Find, 3 a discussion's)
 
@@ -478,7 +488,8 @@ proc openLink(url: string) =
   of lkItem: openItem(h.id)
   of lkUser: openUser(h.user)
   of lkNone:
-    if prefs().openLinks == 0 and "system" in webEngineNames():
+    # (Hacker News's own pages always in Jamra; the rest as the reader chose)
+    if (prefs().openLinks == 0 or domainOf(safe) == "news.ycombinator.com") and "system" in webEngineNames():
       webTitle = ""
       push(Entry(kind: dkWeb, user: safe))
     elif not openUrl(safe): copyText(safe, "Link")
@@ -691,10 +702,43 @@ proc startDownload(it: Item) =
   st.remember(it)
   dlId = it.id
   dlStop.store(false)
+  dlCount.store(0)
   let path = dbPath
   let id = it.id
   let stop = addr dlStop
-  dlJob = job(proc (): DownloadResult = downloadThread(path, id, stop))
+  let count = addr dlCount
+  dlJob = job(proc (): DownloadResult = downloadThread(path, id, stop, count))
+
+proc downloadMark(r: Rect; small = false) =
+  ## A download going on, drawn over its icon at `r`: an arc of the accent going round it and an
+  ## arrow coming down through it, again and again -- frames only while it is in view; still,
+  ## with less movement asked.
+  let t = if reducedMotion(): 0.25 else: float(ui.now mod 1100) / 1100.0
+  let (cx, cy) = (float(r.x) + r.w / 2, float(r.y) + r.h / 2)
+  let rad = min(r.w, r.h) / 2 - float(dp(1))
+  let w = float(dp(if small: 2 else: 3)) * 0.8
+  ring(cx, cy, rad, w, mixColor(ui.theme.window, ui.theme.text, 0.14))
+  let a = -PI / 2 + 2 * PI * t
+  arc(cx, cy, rad, a, a + PI * 0.7, w, accentColor())
+  if not small:
+    # the arrow: falls from the top of the ring to its foot, fading out at the end
+    let drop = (t * 2) - floor(t * 2)
+    let y = cy - rad * 0.45 + rad * 0.5 * drop
+    let ink = mixColor(ui.theme.window, flatInk(), 1.0 - max(0.0, drop - 0.6) / 0.4)
+    let s = rad * 0.32
+    line(int(cx), int(y - s), int(cx), int(y + s), ink)
+    line(int(cx - s), int(y), int(cx), int(y + s), ink)
+    line(int(cx + s), int(y), int(cx), int(y + s), ink)
+  if not reducedMotion(): wakeInShown(r, 16)
+
+proc downloadText(): lent string =
+  ## "Downloading… 57 items", made again only when the count moves.
+  let n = dlCount.load
+  if n != dlShown.n:
+    dlShown.n = n
+    dlShown.text = if n <= 1: "Downloading the story and its comments…"
+                   else: "Downloading for offline reading… " & $n & " items"
+  dlShown.text
 
 proc takeDownload() =
   if dlJob == nil or not dlJob.ended: return
@@ -800,7 +844,7 @@ proc storyRow(it: Item; chosen: bool) =
   else:
     row([-1, 0, 0, 0]):
       label(t.source, 0.85, color = secondaryText())
-      if it.id == dlId: spinner(dp(14))
+      if it.id == dlId: downloadMark(place(dp(16), dp(16)), small = true)
       elif it.id in st.downloads: discard icon(nfCloudDownload, secondaryText(), 0.85)
       else: space(0)
       if st.isSaved(it.id): discard icon(nfBookmark, flatInk(), 0.85) else: space(0)
@@ -1092,6 +1136,16 @@ proc rebuildRows() =
     r.rows.add cr
     if not cr.folded:
       for i in countdown(kids.high, 0): stack.add (kids[i], depth + 1)
+  # which of a row's levels go on below it: the lines that tie replies to what they answer
+  var below: array[32, bool]
+  for i in countdown(r.rows.high, 0):
+    let d = min(r.rows[i].depth, 31)
+    var bits = 0'u32
+    for L in 1 .. d:
+      if below[L]: bits = bits or (1'u32 shl L)
+    r.rows[i].more = bits
+    below[d] = true
+    for L in d + 1 .. 31: below[L] = false
   r.matchSel = clamp(r.matchSel, 0, max(0, r.matches.len - 1))
   # the words round the rows
   let n = r.thread.root.descendants
@@ -1125,6 +1179,7 @@ proc takeReader() =
   r.has = true
   r.docs.clear()
   r.htmls.clear()
+  r.links.clear()
   let story = if t.root.kind == ikComment: t.story else: t.root
   r.title = if story.title.len > 0: story.title else: "Comment by " & t.root.by
   if first:
@@ -1186,6 +1241,69 @@ proc htmlFor(id, part: int; blocks: openArray[Block]): lent string =
     r.htmls[key] = toHtml(blocks, htmlColors(), readPx(), prefs().lineSpacing, r.needle)
   r.htmls[key]
 
+proc insetFace(): Color =
+  ## The face of a card inside a bubble: a shade of the text over the card's color.
+  mixColor(flatCard(), ui.theme.text, 0.055)
+
+proc takePreviews() =
+  ## The previews asked for that have come.
+  var i = 0
+  while i < pvComing.len:
+    let u = pvComing[i]
+    if u in previews and previews[u].job != nil and previews[u].job.ended:
+      if previews[u].job.failed: previews[u].state = 3
+      else:
+        previews[u].pv = previews[u].job.take
+        previews[u].state = if previews[u].pv.ok: 2 else: 3
+      previews[u].job = nil
+      pvComing.delete(i)
+      ui.redraw = true
+    else: inc i
+
+proc linkCard(url: string) =
+  ## A link's card, as a post shows one: its picture, its title, a line about it, its site --
+  ## a shimmering shape of it while it comes, nothing when the page says nothing of itself.
+  if url notin previews:
+    if previews.len > 400 and pvComing.len == 0: previews.clear()
+    previews[url] = PvState()
+  if previews[url].state == 0 and pvComing.len < 4:
+    let path = dbPath
+    let u = url
+    previews[url].state = 1
+    previews[url].job = job(proc (): Preview = fetchPreview(path, u))
+    pvComing.add url
+  case previews[url].state
+  of 0, 1:
+    beginSurfaceCard(tint = insetFace(), key = url)
+    skeletonRows(1, lines = 2, picture = true)
+    endSurfaceCard()
+  of 2:
+    let pv {.cursor.} = previews[url].pv
+    beginSurfaceCard(onTap = true, tint = insetFace(), key = url)
+    template words: untyped =
+      if pv.title.len > 0: label(pv.title, bold = true)
+      if pv.text.len > 0: label(pv.text, 0.9, color = secondaryText())
+      row:
+        discard icon((case pv.kind
+                      of pvVideo: nfPlay
+                      of pvImage: nfImage
+                      of pvItem: nfComments
+                      else: nfLink), secondaryText(), 0.85)
+        label(pv.site, 0.8, color = secondaryText())
+    if pv.kind == pvImage:
+      picture(pv.image, 0, 0, ratio = 1.6, fit = pfContain)
+      words()
+    elif pv.image.len > 0 and layoutWidth() >= dp(460):
+      row([160, -1]):
+        picture(pv.image, 160, 100)
+        col: words()
+    elif pv.image.len > 0:
+      picture(pv.image, 0, 0, ratio = 1.91)
+      words()
+    else: words()
+    if endSurfaceCard().clicked: openLink(url)
+  else: discard
+
 var codeLines: Table[int, seq[string]]
 
 proc body(id: int) =
@@ -1204,20 +1322,21 @@ proc body(id: int) =
         codeLines[key] = ls
       let n = codeLines[key].len
       withId(key):
-        surfaceCard:
-          row([-1, 0, 0]):
-            label(plural(n, "line", "lines"), 0.85, color = secondaryText())
-            if toolButton("Wrap", "Fit the lines to the width", down = key notin reader.wrapOff):
-              if key in reader.wrapOff: reader.wrapOff.excl key else: reader.wrapOff.incl key
-            copyButton(d.blocks[i].code, "Copy code")
-          if key notin reader.wrapOff:
-            htmlBlock(htmlFor(id, part, d.blocks.toOpenArray(i, i)))
-          else:
-            var sel = reader.codeSel.getOrDefault(key, 0)
-            let k = key
-            let lineOf = proc (li: int; s: var string) = s.add codeLines[k][li]
-            lineView(n, lineOf, sel, height = min(dp(420), (n + 2) * (FontH + dp(3))), mono = true)
-            reader.codeSel[key] = sel
+        beginSurfaceCard(tint = insetFace(), key = "code")
+        row([-1, 0, 0]):
+          label(plural(n, "line", "lines"), 0.85, color = secondaryText())
+          if toolButton("Wrap", "Fit the lines to the width", down = key notin reader.wrapOff):
+            if key in reader.wrapOff: reader.wrapOff.excl key else: reader.wrapOff.incl key
+          copyButton(d.blocks[i].code, "Copy code")
+        if key notin reader.wrapOff:
+          htmlBlock(htmlFor(id, part, d.blocks.toOpenArray(i, i)))
+        else:
+          var sel = reader.codeSel.getOrDefault(key, 0)
+          let k = key
+          let lineOf = proc (li: int; s: var string) = s.add codeLines[k][li]
+          lineView(n, lineOf, sel, height = min(dp(420), (n + 2) * (FontH + dp(3))), mono = true)
+          reader.codeSel[key] = sel
+        endSurfaceCard()
       inc i
     else:
       var j = i
@@ -1227,6 +1346,9 @@ proc body(id: int) =
       i = j
     inc part
   if d.truncated: label("This text was too long and is cut here.", 0.85, color = secondaryText())
+  if prefs().linkPreviews:
+    if id notin reader.links: reader.links[id] = linksOf(d)
+    for u in reader.links[id]: linkCard(u)
 
 proc storyHead() =
   ## The top of a discussion: the story (or the reply opened by itself), its text, its poll.
@@ -1310,17 +1432,28 @@ proc storyHead() =
           touchState()
 
 proc replyRow(cr: CRow; at: int) =
+  ## A reply as a bubble: a comment on the story in the card's color, an answer to someone in a
+  ## tint of the accent (the story's author's a stronger one), each tied by a line to what it
+  ## answers -- down the side of the replies between, round the corner into its bubble.
   template r: untyped = reader
   let it {.cursor.} = r.thread.items[cr.id]
-  let deep = if isCompact(): 5 else: 10
-  let indent = min(cr.depth, deep) * 14
+  const step = 20                                  # (design pixels a level is set in by)
+  let deep = if isCompact(): 4 else: 9
+  let d = min(cr.depth, deep)
   let (x0, _) = layoutOrigin()
   let y0 = layoutY()
+  let own = it.by.len > 0 and it.by == r.thread.root.by
+  let face = if cr.context: mixColor(ui.theme.window, ui.theme.text, 0.035)
+             elif own: mixColor(flatCard(), accentColor(), 0.16)
+             elif cr.depth == 0: flatCard()
+             else: mixColor(flatCard(), accentColor(), 0.06)
   template inner: untyped =
     row:
       if it.deleted or it.by.len == 0: label("[deleted]", color = secondaryText())
-      elif link(it.by): openUser(it.by)
-      if it.by.len > 0 and it.by == r.thread.root.by: pill("OP", accentColor())
+      else:
+        if avatar(it.by, 22): openUser(it.by)
+        if link(it.by): openUser(it.by)
+      if own: pill("OP", accentColor())
       if r.newSince > 0 and it.id > r.newSince: pill("New", goodColor())
       if link(ageText(it.time, nowUnix())): openItem(it.id)
       if cr.folded and cr.hiddenReplies > 0:
@@ -1334,20 +1467,34 @@ proc replyRow(cr: CRow; at: int) =
       if toolButton(nfEllipsisH, "More"):
         menuRow = it.id
         openPopupMenu("reply", ui.lastRect.x, ui.lastRect.y + ui.lastRect.h)
-    if not cr.folded:
-      if cr.context:
-        withTheme(ui.theme): body(it.id)
-      else: body(it.id)
+    if not cr.folded: body(it.id)
+  template bubble: untyped =
+    beginSurfaceCard(pad = 10, corner = 16.0, tint = face, key = "reply")
+    inner()
+    endSurfaceCard()
   withId(cr.id):
-    if indent > 0:
-      row([indent, -1]):
+    if d > 0:
+      row([d * step, -1]):
         space(0)
-        col: inner()
-      fill(rect(x0 + dp(indent) - dp(8), y0, dp(2), layoutY() - y0), mixColor(ui.theme.window, ui.theme.text, 0.14))
-    else: inner()
-    separator()
+        col: bubble()
+    else: bubble()
+    space(dp(4))
+  # the lines: those that pass by to a reply further down, and this reply's own, into its bubble
+  let y1 = layoutY()
+  let ink = mixColor(ui.theme.window, ui.theme.text, 0.2)
+  let w = max(1, dp(2))
+  for L in 1 .. d:
+    let x = x0 + dp((L - 1) * step + step div 2)
+    let goesOn = (cr.more and (1'u32 shl L)) != 0
+    if L < d or cr.depth > d:
+      if goesOn: fill(rect(x, y0, w, y1 - y0), ink)
+    else:
+      let my = y0 + dp(24)
+      fill(rect(x, y0, w, (if goesOn: y1 - y0 else: my - y0)), ink)
+      fill(rect(x, my, x0 + dp(d * step) - x, w), ink)
+      disc(float(x0 + dp(d * step)), float(my) + w / 2, float(dp(3)), ink)
   if r.matches.len > 0 and r.needle.len > 0 and r.matches[r.matchSel] == at:
-    fill(rect(x0 - dp(6), y0, dp(3), layoutY() - y0 - dp(6)), accentColor())
+    fill(rect(x0 + dp(d * step) - dp(5), y0 + dp(8), dp(3), y1 - y0 - dp(20)), accentColor())
 
 proc replyMenu() =
   ## The menu of the reply whose "More" was pressed.
@@ -1392,7 +1539,9 @@ proc readerBar(compact: bool) =
     let isStory = r.has and story.kind != ikComment
     if not isStory: space(0)
     elif dlId == r.id:
-      if toolButton(nfTimes, "Cancel the download", size = 1.2): dlStop.store(true)
+      # (the button is there for the press and the screen reader; the mark is drawn over its face)
+      if toolButton(" ", "Downloading: tap to cancel", size = 1.2): dlStop.store(true)
+      downloadMark(inset(ui.lastRect, dp(3)))
     elif r.id in st.downloads:
       if toolButton(nfCheckCircle, "Kept offline: stop keeping it", size = 1.2): releaseOffline(r.id)
     elif toolButton(nfDownload, "Download for offline reading", size = 1.2): startDownload(story)
@@ -1426,7 +1575,12 @@ proc readerBar(compact: bool) =
         rebuildRows()
         if r.matches.len > 0: r.feed.scrollTo(r.matches[0] + 1)
       else: wakeIn(60)
-  busyBar(r.loading and r.has, name = "Loading")
+  if dlId == r.id and dlId != 0:
+    row([-1, 0]):
+      label(downloadText(), 0.85, color = secondaryText())
+      if toolButton("Cancel", "Stop the download"): dlStop.store(true)
+    wakeIn(250)                        # (the count, as it moves)
+  busyBar((r.loading and r.has) or (dlId == r.id and dlId != 0), name = "Loading")
 
 proc readerPage(compact: bool) =
   template r: untyped = reader
@@ -1581,6 +1735,8 @@ proc settingsPage() =
         if pick < AccentNames.len: p.accent = AccentNames[pick]
         elif acc >= 0: p.accent = AccentHex[acc]
       settingToggle("Compact story rows", p.compactRows, "The source, author and age on one line")
+      settingToggle("Link previews", p.linkPreviews,
+                    "A card for the links in a reply. Each linked site is asked for its title and picture")
       settingChoice("Open links", ["In Jamra", "In the browser"], p.openLinks,
                     (if "system" in webEngineNames(): "" else: "This system has no web view: links open in the browser"))
     if p.appearance == 3 or p.accent notin AccentNames:
@@ -1920,6 +2076,7 @@ proc frame() =
   takeOutside()
   takeDownload()
   takeAccount()
+  takePreviews()
   let sh = shape()
   var tab = max(0, PhoneTabs.find(dest))
   if dest notin PhoneTabs: tab = 4
