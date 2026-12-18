@@ -1,0 +1,1680 @@
+## Jamra (جمرة, "ember") -- a Hacker News reader made with Retro Nim UI in its flat Harmony look:
+## the six public feeds, discussions with folding, sorting, Find and new replies, polls, profiles,
+## full-text search, a library of saved, read and hidden stories, discussions kept for reading
+## offline, mute rules, and a backup of the reading data. One layout from a phone to a wide
+## desktop window.
+##
+## A rebuild, in Nim, of Ember (https://github.com/FerroUI/Ember, MIT) -- see NOTICE.md.
+##
+##   nim c -r -d:release src/jamra.nim
+##   retroapk src/jamra.nim --name:Jamra --id:net.foxoman.jamra --permission:INTERNET
+##
+## Developed by Sultan Al Isaiee @foxoman -- www.foxoman.net
+
+import std/[os, strutils, tables, sets, json, atomics]
+import retroui, retroui/[feed, mobile, htmlview, jobs, native]
+import jamra/[model, hnhtml, store, repo]
+
+const
+  AppName = "Jamra"
+  AppVersion = "0.1.0"
+
+# ---- what the app keeps ---------------------------------------------------------------------------
+
+type
+  Dest = enum dFront, dLatest, dBest, dAsk, dShow, dJobs, dSaved, dHistory, dHidden, dSearch, dMore
+  Shape = enum shPhone, shStrip, shRail, shWide
+  DetailKind = enum dkNone, dkThread, dkProfile, dkSettings, dkKeys
+  Entry = object
+    kind: DetailKind
+    id: int
+    user: string
+  ListState = object
+    items: seq[Item]
+    ids: seq[int]
+    page, pages, total: int
+    failed: seq[int]
+    job: Job[FeedPage]
+    sjob: Job[SearchResult]
+    rjob: Job[ItemsResult]
+    feed: Feed
+    asked, loaded: bool
+    source: Source
+    at: int64
+    error: string
+    shown: seq[int]          # (the items a list shows now: their places in `items`)
+    shownAt: int             # (the `version` they were worked out for)
+    unread: int
+    subtitle: string
+  CRow = object
+    id, depth, hiddenReplies: int
+    folded, context: bool
+  RowText = object
+    source, left, points, replies, preview: string
+  Reader = object
+    id: int
+    thread: Discussion
+    has, loading: bool
+    job: Job[Discussion]
+    budget, order: int
+    rows: seq[CRow]
+    rowsAt: int
+    feed: Feed
+    findOpen: bool
+    find, needle: string
+    findTyped: int
+    matches: seq[int]
+    matchSel: int
+    newOnly: bool
+    newSince, newCount: int
+    docs: Table[int, Doc]
+    htmls: Table[int, string]
+    htmlsAt: int
+    wrapOff: HashSet[int]
+    codeSel: Table[int, int]
+    counts, title, footer: string
+    placed: bool
+  Profile = object
+    name: string
+    job: Job[UserPage]
+    page: UserPage
+    has: bool
+    about: string
+    aboutAt: int
+
+var
+  dbPath = getEnv("JAMRA_DATABASE", dataDir(AppName) / "reader.sqlite3")
+  st = initState()
+  stateError = ""              # (the state could not be read: nothing is written over it)
+  version = 1                  # (goes up with every change a list or a row's text depends on)
+  themeAt = 0                  # (goes up when the colors or the reading type change)
+  dirty = false
+  dirtyAt = 0
+  saveJob: Job[bool]
+  dest = dFront
+  lists: array[Dest, ListState]
+  unreadOnly = false
+  trail: seq[Entry]            # (the pages opened in the detail pane; the last is shown)
+  reader: Reader
+  profile: Profile
+  focusRead = false
+  rowTexts: Table[int, RowText]
+  themeKey = ""
+  undoWork: proc () {.closure.}
+  menuRow = 0                  # (the reply its menu is open for)
+  # the search form
+  sText, sAuthor, sStory, sPoints, sComments = ""
+  sKind, sSort, sSince = 0
+  sMore = false
+  sError = ""
+  sQuery: SearchQuery
+  findBox = ""                 # (Find in a collection)
+  findOpen = false
+  # a download going on
+  dlJob: Job[DownloadResult]
+  dlId = 0
+  dlStop: Atomic[bool]
+  # settings
+  storage: Job[StorageUse]
+  storageText = ""
+  askClear = 0                 # (1 temporary, 2 content, 3 history: the question is open)
+  askOpen = false
+  backupText = ""
+  importText, importNote = ""
+  importState: ReaderState
+  importReady = false
+  ruleKind = 0
+  ruleDraft: array[3, seq[string]]
+  ruleText = ""
+  rulesLoaded = false
+  topSearch = ""
+  focusOn = 0                  # (the box that takes the keys next: 1 the form, 2 a list's Find, 3 a discussion's)
+
+const
+  PublicFeeds = [dFront, dLatest, dBest, dAsk, dShow, dJobs]
+  DestNames: array[Dest, string] = ["Front page", "Latest", "Best", "Ask HN", "Show HN", "Jobs",
+                                    "Saved for later", "History", "Hidden stories", "Search", "More"]
+  DestGlyphs: array[Dest, string] = [nfHome, nfClock, nfStar, nfComment, nfLightbulb, nfBriefcase,
+                                     nfBookmark, nfHistory, nfEyeSlash, nfSearch, nfEllipsisH]
+  SinceNames = ["Any time", "Past 24 hours", "Past week", "Past month", "Past year"]
+  SinceDays = [0, 1, 7, 31, 365]
+  BaseReadPx = 15
+
+proc feedKind(d: Dest): FeedKind = FeedKind(ord(d))
+proc isPublic(d: Dest): bool = d <= dJobs
+proc isLibrary(d: Dest): bool = d in {dSaved, dHistory, dHidden}
+
+proc touchState() =
+  ## The reader's state changed: lists follow, and it is written soon.
+  inc version
+  dirty = true
+  dirtyAt = ui.now
+  wakeIn(900)
+
+proc current(): Entry =
+  if trail.len > 0: trail[^1] else: Entry()
+
+proc shape(): Shape =
+  if ui.w >= dp(600) and ui.w < dp(960) and ui.h <= dp(500): shStrip
+  elif ui.w < dp(760): shPhone
+  elif ui.w < dp(1120): shRail
+  else: shWide
+
+proc onePane(): bool = shape() in {shPhone, shStrip}
+
+# ---- colors and type ------------------------------------------------------------------------------
+
+proc hexColor(h: string): Color =
+  try: color(parseHexInt(h[1 .. 2]), parseHexInt(h[3 .. 4]), parseHexInt(h[5 .. 6]))
+  except CatchableError: color(0xC4, 0x50, 0x1B)
+
+proc hexOf(c: Color): string =
+  "#" & toHex(int(c.r), 2) & toHex(int(c.g), 2) & toHex(int(c.b), 2)
+
+proc applyTheme() =
+  ## The Harmony look in the reader's colors: light, dark or as the system is, their accent.
+  let dark = case st.prefs.appearance
+             of 1: false
+             of 2: true
+             else: systemDarkMode()
+  let key = $dark & st.prefs.accentHex & $st.prefs.textSize & $st.prefs.lineSpacing
+  if key == themeKey: return
+  themeKey = key
+  let acc = hexColor(st.prefs.accentHex)
+  ui.theme = schemeOf(
+    if dark: SchemeColors(accent: acc, paper: color(0x1E, 0x1D, 0x1C), ink: color(0xF3, 0xF0, 0xEB), dark: true)
+    else: SchemeColors(accent: acc, paper: color(0xF4, 0xF2, 0xEE), ink: color(0x1D, 0x1B, 0x19), dark: false))
+  inc themeAt
+  ui.redraw = true
+
+proc htmlColors(): HtmlColors =
+  let t = ui.theme
+  HtmlColors(text: hexOf(t.text), muted: hexOf(secondaryText()), link: hexOf(flatInk()),
+             rule: hexOf(mixColor(t.window, t.text, 0.35)),
+             mark: hexOf(mixColor(t.window, accentColor(), 0.45)), markText: hexOf(t.text),
+             codeBack: hexOf(mixColor(t.window, t.text, 0.08)))
+
+proc readPx(): int = BaseReadPx * st.prefs.textSize div 100
+
+# ---- messages, undo -------------------------------------------------------------------------------
+
+proc say(msg: string; undo: proc () {.closure.} = nil) =
+  undoWork = undo
+  showSnackbar(msg, if undo != nil: "Undo" else: "", 6000)
+
+proc copyText(text, what: string) =
+  putClipboardText(text)
+  say(what & " copied")
+
+# ---- the story lists ------------------------------------------------------------------------------
+
+proc textsOf(it: Item): lent RowText =
+  ## A row's words, made once for an item (again when the lists change).
+  if it.id notin rowTexts:
+    if rowTexts.len > 4000: rowTexts.clear()
+    var r = RowText(source: sourceText(it))
+    let age = ageText(it.time, nowUnix())
+    r.left = if it.by.len > 0 and age.len > 0: it.by & " · " & age else: it.by & age
+    if it.kind notin {ikJob, ikComment}:
+      r.points = $it.score
+      r.replies = $it.descendants
+    if it.kind == ikComment: r.preview = parseHtml(it.text).preview(180)
+    rowTexts[it.id] = r
+  rowTexts[it.id]
+
+proc startFeed(d: Dest; page: int; policy: Policy) =
+  ## Asks for a page of a public feed (on a worker).
+  if lists[d].job != nil and lists[d].job.running: return
+  let path = dbPath
+  let kind = feedKind(d)
+  let known = if page > 0: lists[d].ids else: @[]
+  lists[d].asked = true
+  lists[d].error = ""
+  lists[d].feed.error = ""
+  if page == 0 and lists[d].loaded: lists[d].feed.refreshing = true
+  else: lists[d].feed.loading = true
+  lists[d].job = job(proc (): FeedPage = loadFeed(path, kind, page, policy, known))
+
+proc takeFeed(d: Dest) =
+  ## A page asked for has come: into the list.
+  template L: untyped = lists[d]
+  if L.job == nil or not L.job.ended: return
+  L.feed.refreshing = false
+  L.feed.loading = false
+  if L.job.failed:
+    L.error = L.job.error
+    L.job = nil
+    if not L.loaded: L.feed.error = L.error
+    return
+  let p = L.job.take
+  L.job = nil
+  L.error = p.error
+  if p.source == srcMissing:
+    if not L.loaded: L.feed.error = (if p.error.len > 0: p.error else: "The feed could not be loaded.")
+    else: say("Could not refresh: " & p.error)
+    return
+  if p.page == 0:
+    L.items = p.items
+    L.failed = p.failed
+    L.ids = p.ids
+    rowTexts.clear()
+  else:
+    var have = initHashSet[int]()
+    for it in L.items: have.incl it.id
+    for it in p.items:
+      if it.id notin have: L.items.add it
+    L.failed.add p.failed
+  L.page = p.page
+  L.source = p.source
+  if p.at > 0: L.at = p.at
+  L.loaded = true
+  inc version
+
+proc hasMore(d: Dest): bool =
+  if isPublic(d): (lists[d].page + 1) * PageSize < lists[d].ids.len
+  elif d == dSearch: lists[d].page + 1 < lists[d].pages
+  else: false
+
+proc startSearch(page: int; policy = poCacheFirst) =
+  template L: untyped = lists[dSearch]
+  if L.sjob != nil and L.sjob.running: return
+  let path = dbPath
+  let q = sQuery
+  L.asked = true
+  L.error = ""
+  L.feed.error = ""
+  if page == 0:
+    L.items.setLen 0
+    L.loaded = false
+    inc version
+  L.feed.loading = true
+  L.page = page
+  L.sjob = job(proc (): SearchResult = runSearch(path, q, page, policy))
+
+proc takeSearch() =
+  template L: untyped = lists[dSearch]
+  if L.sjob == nil or not L.sjob.ended: return
+  L.feed.loading = false
+  if L.sjob.failed:
+    L.feed.error = L.sjob.error
+    L.sjob = nil
+    return
+  let r = L.sjob.take
+  L.sjob = nil
+  if r.source == srcMissing:
+    L.feed.error = if r.error.len > 0: r.error else: "The search could not be run."
+    return
+  L.items.add r.page.hits
+  L.pages = r.page.pages
+  L.total = r.page.total
+  L.source = r.source
+  L.loaded = true
+  inc version
+
+proc libraryIds(d: Dest): seq[int] =
+  case d
+  of dSaved: st.saved
+  of dHistory: st.history
+  of dHidden: st.hidden
+  else: @[]
+
+proc refreshShown(d: Dest) =
+  ## Works out which items the list shows (the filters, Find), once for each change.
+  template L: untyped = lists[d]
+  if L.shownAt == version: return
+  L.shownAt = version
+  L.shown.setLen 0
+  L.unread = 0
+  if isLibrary(d):
+    L.items.setLen 0
+    let words = findBox.toLowerAscii.splitWhitespace
+    for id in libraryIds(d):
+      if id notin st.heads: continue
+      let it = itemOf(id, st.heads[id])
+      if findOpen and words.len > 0:
+        let hay = (it.title & " " & it.by & " " & domainOf(it.url)).toLowerAscii
+        var all = true
+        for w in words:
+          if w notin hay: all = false
+        if not all: continue
+      L.items.add it
+    for i in 0 ..< L.items.len: L.shown.add i
+    L.loaded = true
+  else:
+    for i in 0 ..< L.items.len:
+      if not st.shownIn(L.items[i]): continue
+      let unread = not st.isRead(L.items[i].id)
+      if unread: inc L.unread
+      if unreadOnly and not unread and L.items[i].id != reader.id: continue
+      L.shown.add i
+  # the line under the title
+  if d == dSearch:
+    L.subtitle = if not L.loaded: "" else: plural(L.total, "result", "results")
+  elif isLibrary(d):
+    L.subtitle = plural(L.shown.len, "story", "stories")
+  else:
+    L.subtitle = plural(L.shown.len, "story", "stories")
+    if L.loaded:
+      L.subtitle.add(case L.source
+                     of srcStale: " · Offline copy"
+                     of srcCache: " · Kept copy"
+                     else: " · Updated")
+    if L.unread > 0: L.subtitle.add " · " & $L.unread & " unread"
+
+# ---- opening things -------------------------------------------------------------------------------
+
+proc leaveReader() =
+  ## The discussion shown is about to give way: its place is kept.
+  if reader.has and reader.rows.len > 0 and not reader.findOpen and not reader.newOnly:
+    let top = clamp(reader.feed.first - 1, 0, reader.rows.len - 1)
+    if reader.feed.first > 1: st.place[reader.id] = reader.rows[top].id
+    else: st.place.del reader.id
+    dirty = true
+    dirtyAt = ui.now
+
+proc loadReader(policy = poCacheFirst) =
+  let path = dbPath
+  let id = reader.id
+  let budget = reader.budget
+  reader.loading = true
+  reader.feed.error = ""
+  if reader.has: reader.feed.refreshing = true else: reader.feed.loading = true
+  reader.job = job(proc (): Discussion = loadThread(path, id, budget, policy))
+
+proc showEntry(e: Entry) =
+  leaveReader()
+  case e.kind
+  of dkThread:
+    reader = Reader(id: e.id, budget: FirstBudget, order: reader.order)
+    loadReader()
+  of dkProfile:
+    profile = Profile(name: e.user)
+    let path = dbPath
+    let name = e.user
+    profile.job = job(proc (): UserPage = loadUser(path, name, poCacheFirst))
+  else: discard
+
+proc push(e: Entry) =
+  if trail.len > 0 and trail[^1] == e: return
+  # (settings and the keys are places, not history: one of each)
+  if e.kind in {dkSettings, dkKeys}:
+    var i = 0
+    while i < trail.len:
+      if trail[i].kind == e.kind: trail.delete(i) else: inc i
+  trail.add e
+  if trail.len > 24: trail.delete(0)
+  showEntry(e)
+  ui.redraw = true
+
+proc openItem(id: int) = push(Entry(kind: dkThread, id: id))
+proc openUser(name: string) = push(Entry(kind: dkProfile, user: name))
+
+proc goBack(): bool =
+  ## The page before, in the detail pane: false when there was none.
+  if trail.len == 0: return false
+  leaveReader()
+  trail.setLen(trail.len - 1)
+  focusRead = false
+  if trail.len > 0: showEntry(trail[^1])
+  else: reader = Reader(order: reader.order)
+  ui.redraw = true
+  true
+
+proc openLink(url: string) =
+  ## A link in a text: Hacker News's own items and profiles open here, the rest in the browser.
+  let safe = safeLink(url)
+  if safe.len == 0:
+    say("That link cannot be opened.")
+    return
+  let h = parseHnLink(safe)
+  case h.kind
+  of lkItem: openItem(h.id)
+  of lkUser: openUser(h.user)
+  of lkNone:
+    if not openUrl(safe): copyText(safe, "Link")
+
+proc submitSearch(text: string) =
+  ## The search box's Enter: a pasted Hacker News link opens; else the search runs.
+  let t = text.strip
+  let h = parseHnLink(t)
+  if h.kind == lkItem:
+    openItem(h.id)
+    return
+  if h.kind == lkUser:
+    openUser(h.user)
+    return
+  sError = ""
+  if t.len > MaxSearchText:
+    sError = "A search can be " & $MaxSearchText & " characters at most."
+    return
+  var q = SearchQuery(text: t, kind: SearchKind(sKind), byDate: sSort == 1, sinceDays: SinceDays[sSince])
+  let a = sAuthor.strip.strip(chars = {'@'})
+  if a.len > 0:
+    if not validUser(a):
+      sError = "An author's name is 2 to 15 letters, digits, - or _."
+      sMore = true
+      return
+    q.author = a
+  if sStory.strip.len > 0:
+    let l = parseHnLink(sStory)
+    if l.kind == lkItem: q.story = l.id
+    else:
+      try: q.story = parseInt(sStory.strip)
+      except ValueError:
+        sError = "The discussion is an item's number or its Hacker News link."
+        sMore = true
+        return
+  for (src, dst) in [(sPoints, addr q.minPoints), (sComments, addr q.minComments)]:
+    if src.strip.len > 0:
+      try: dst[] = max(0, parseInt(src.strip))
+      except ValueError:
+        sError = "Points and comments are whole numbers."
+        sMore = true
+        return
+  if q.text.len == 0 and q.author.len == 0 and q.story == 0:
+    sError = "Type what to search for."
+    return
+  sQuery = q
+  if t.len > 0:
+    st.addRecent(t)
+    touchState()
+  dest = dSearch
+  startSearch(0)
+
+# ---- what can be done to a story ------------------------------------------------------------------
+
+proc toggleSaved(it: Item) =
+  let was = st.isSaved(it.id)
+  let at = st.saved.find(it.id)
+  st.setSaved(it, not was)
+  touchState()
+  let copy = it
+  say(if was: "Removed from Saved" else: "Saved for later", proc () =
+    st.setSaved(copy, was, max(0, at))
+    touchState())
+
+proc toggleHidden(it: Item) =
+  let was = st.isHidden(it.id)
+  st.setHidden(it, not was)
+  touchState()
+  let copy = it
+  say(if was: "Story restored" else: "Story hidden", proc () =
+    st.setHidden(copy, was)
+    touchState())
+
+proc toggleRead(it: Item) =
+  if st.isRead(it.id): st.markUnread(it.id)
+  else: st.markRead(it, nowUnix())
+  touchState()
+
+proc startDownload(it: Item) =
+  if dlJob != nil and dlJob.running:
+    say("Another discussion is being downloaded.")
+    return
+  st.remember(it)
+  dlId = it.id
+  dlStop.store(false)
+  let path = dbPath
+  let id = it.id
+  let stop = addr dlStop
+  dlJob = job(proc (): DownloadResult = downloadThread(path, id, stop))
+
+proc takeDownload() =
+  if dlJob == nil or not dlJob.ended: return
+  let id = dlId
+  if dlJob.failed:
+    say("The download failed: " & dlJob.error)
+  else:
+    let r = dlJob.take
+    if r.cancelled: say("Download cancelled")
+    elif r.kept == 0: say("Nothing could be downloaded" & (if r.thread.error.len > 0: ": " & r.thread.error else: "."))
+    else:
+      st.downloads[id] = Download(at: nowUnix(), items: r.kept)
+      if id in st.heads and not st.isSaved(id): st.setSaved(itemOf(id, st.heads[id]), true)
+      touchState()
+      if r.complete: say("Kept for offline reading: " & plural(r.kept, "item", "items"))
+      else:
+        say("Kept " & plural(r.kept, "item", "items") & "; " &
+            $(r.thread.failed.len + r.thread.pending.len) & " could not be got. Download again to retry.")
+  dlJob = nil
+  dlId = 0
+
+proc releaseOffline(id: int) =
+  st.downloads.del id
+  touchState()
+  let path = dbPath
+  discard job(proc (): bool =
+    let d = openStore(path)
+    d.releaseDownload(id)
+    d.close()
+    true)
+  say("No longer kept offline")
+
+proc storyActions(it: Item): seq[string] =
+  result = @[if st.isSaved(it.id): "Unsave" else: "Save",
+             if st.isHidden(it.id): "Restore" else: "Hide",
+             if st.isRead(it.id): "Mark unread" else: "Mark read",
+             if it.id in st.downloads: "Stop keeping offline" else: "Download for offline reading",
+             "Copy Hacker News link"]
+
+proc doStoryAction(it: Item; a: int) =
+  case a
+  of 0: toggleSaved(it)
+  of 1: toggleHidden(it)
+  of 2: toggleRead(it)
+  of 3:
+    if it.id in st.downloads: releaseOffline(it.id) else: startDownload(it)
+  of 4: copyText(hnItemLink(it.id), "Link")
+  else: discard
+
+proc storyRow(it: Item; chosen: bool) =
+  ## A story in a list: where it is from, its headline, who and when, points and replies.
+  let t {.cursor.} = textsOf(it)
+  let (x0, _) = layoutOrigin()
+  let y0 = layoutY()
+  let read = st.isRead(it.id)
+  let ink = if read: secondaryText() else: ui.theme.text
+  if st.prefs.compactRows:
+    label(it.title, bold = not read, color = ink)
+    row([-1, 0, 0]):
+      label(t.source & " · " & t.left, 0.85, color = secondaryText())
+      if t.points.len > 0:
+        iconLabel(nfArrowUp, t.points, secondaryText(), secondaryText())
+        iconLabel(nfComment, t.replies, secondaryText(), secondaryText())
+  else:
+    row([-1, 0, 0, 0]):
+      label(t.source, 0.85, color = secondaryText())
+      if it.id == dlId: spinner(dp(14))
+      elif it.id in st.downloads: discard icon(nfCloudDownload, secondaryText(), 0.85)
+      else: space(0)
+      if st.isSaved(it.id): discard icon(nfBookmark, flatInk(), 0.85) else: space(0)
+      if read: discard icon(nfCheck, secondaryText(), 0.85) else: space(0)
+    label((if it.title.len > 0: it.title else: "(no title)"), 1.12, bold = true, color = ink)
+    if t.preview.len > 0: label(t.preview, 0.9, color = secondaryText())
+    row([-1, 0, 0]):
+      label(t.left, 0.85, color = secondaryText())
+      if t.points.len > 0:
+        iconLabel(nfArrowUp, t.points, secondaryText(), secondaryText())
+        iconLabel(nfComment, t.replies, secondaryText(), secondaryText())
+  space(dp(2))
+  separator()
+  if chosen: fill(rect(x0 - dp(6), y0, dp(3), layoutY() - y0 - dp(6)), accentColor())
+
+proc openFromList(d: Dest; it: Item) =
+  if it.kind == ikJob and it.text.len == 0 and it.url.len > 0:
+    st.markRead(it, nowUnix())
+    touchState()
+    openLink(it.url)
+  else: openItem(it.id)
+
+proc nextStory(step: int) =
+  ## J and K: the next or the previous story of the list.
+  template L: untyped = lists[dest]
+  if dest == dMore or L.shown.len == 0: return
+  var at = -1
+  for k, i in L.shown:
+    if L.items[i].id == reader.id: at = k
+  let to = clamp(at + step, 0, L.shown.len - 1)
+  if to == at: return
+  L.feed.scrollTo(max(0, to - 1))
+  openFromList(dest, L.items[L.shown[to]])
+
+proc listHeader(d: Dest; showTools: bool) =
+  template L: untyped = lists[d]
+  row([-1, 0, 0, 0]):
+    col:
+      heading(DestNames[d], 2)
+      if L.subtitle.len > 0: label(L.subtitle, 0.85, color = secondaryText())
+    if isPublic(d) or d == dSearch:
+      if toolButton("Unread", "Only unread stories (U)", down = unreadOnly):
+        unreadOnly = not unreadOnly
+        inc version
+    elif isLibrary(d):
+      if toolButton(nfSearch, "Find in this collection (Ctrl+F)", down = findOpen, size = 1.2):
+        findOpen = not findOpen
+        if findOpen: focusOn = 2
+        inc version
+    else: space(0)
+    if showTools and isPublic(d):
+      if toolButton(nfRefresh, "Refresh (R)", size = 1.2): startFeed(d, 0, poRefresh)
+    else: space(0)
+    if showTools:
+      if toolButton(nfCog, "Settings", size = 1.2): push(Entry(kind: dkSettings))
+    else: space(0)
+  if isLibrary(d) and findOpen:
+    if focusOn == 2:
+      focusOn = 0
+      focusFirstText()
+    if searchBox(findBox, "Find in " & DestNames[d]): inc version
+  busyBar(L.feed.refreshing, name = "Refreshing")
+
+proc storyList(d: Dest; showTools: bool) =
+  ## A list of stories: a public feed, a library collection, the search's results.
+  template L: untyped = lists[d]
+  if isPublic(d):
+    if not L.asked: startFeed(d, 0, poCacheFirst)
+    takeFeed(d)
+  elif d == dSearch: takeSearch()
+  refreshShown(d)
+  listHeader(d, showTools)
+  L.feed.empty =
+    if d == dSaved: "Nothing saved yet. Save a story from its menu to find it here."
+    elif d == dHistory: "Stories you open are listed here."
+    elif d == dHidden: "Stories you hide are listed here."
+    elif d == dSearch: "No results."
+    elif unreadOnly and L.items.len > 0: "Everything loaded is read."
+    else: "No stories."
+  let extra = if L.failed.len > 0 or (unreadOnly and hasMore(d)): 1 else: 0
+  let n = L.shown.len
+  for i in feed(n + extra, L.feed, key = "list" & $ord(d), rowH = 92):
+    if i >= n:
+      # the list's foot: what could not be got, more unread
+      row:
+        if L.failed.len > 0:
+          if button("Retry " & plural(L.failed.len, "unavailable story", "unavailable stories")):
+            let path = dbPath
+            let ids = L.failed
+            L.rjob = job(proc (): ItemsResult = retryItems(path, ids))
+        if unreadOnly and hasMore(d) and button("Find more unread"): startFeed(d, L.page + 1, poCacheFirst)
+      continue
+    let it {.cursor.} = L.items[L.shown[i]]
+    let (x0, _) = layoutOrigin()
+    let y0 = layoutY()
+    withId(it.id):
+      storyRow(it, it.id == reader.id and current().kind == dkThread)
+      let a = liftMenu(rect(x0, y0, layoutWidth(), layoutY() - y0), "story", storyActions(it))
+      if a >= 0: doStoryAction(it, a)
+  if L.feed.tapped >= 0 and L.feed.tapped < n: openFromList(d, L.items[L.shown[L.feed.tapped]])
+  if L.feed.refresh and isPublic(d): startFeed(d, 0, poRefresh)
+  if L.feed.retry:
+    if isPublic(d): startFeed(d, 0, poRefresh) elif d == dSearch: startSearch(0, poRefresh)
+  if L.feed.more and hasMore(d):
+    if isPublic(d): startFeed(d, L.page + 1, poCacheFirst) elif d == dSearch: startSearch(L.page + 1)
+  # stories asked for again have come
+  if L.rjob != nil and L.rjob.ended:
+    if not L.rjob.failed:
+      let r = L.rjob.take
+      var still: seq[int]
+      for id in L.failed:
+        if id in r.items:
+          # back at its rank
+          let rank = L.ids.find(id)
+          var at = L.items.len
+          for k in 0 ..< L.items.len:
+            if L.ids.find(L.items[k].id) > rank:
+              at = k
+              break
+          L.items.insert(r.items[id], at)
+        elif id notin r.gone: still.add id
+      L.failed = still
+      inc version
+    L.rjob = nil
+
+# ---- the search page ------------------------------------------------------------------------------
+
+proc searchPage(showTools: bool) =
+  template L: untyped = lists[dSearch]
+  if L.asked and (L.loaded or L.feed.loading or L.feed.error.len > 0):
+    row:
+      if button("Edit search", nfArrowLeft):
+        L.asked = false
+        focusOn = 1
+    storyList(dSearch, showTools)
+    return
+  beginPanel(-1, "searchform", plain = true)
+  heading("Search", 2)
+  label("Stories and comments, by Algolia's Hacker News search. A pasted Hacker News link opens here.",
+        0.85, color = secondaryText())
+  if focusOn == 1:
+    focusOn = 0
+    focusFirstText()
+  discard searchBox(sText, "Search or paste an HN link")
+  row:
+    combo(["Stories", "Comments", "Ask HN", "Show HN", "Polls"], sKind, w = 130)
+    combo(["By relevance", "By date"], sSort, w = 130)
+    combo(SinceNames, sSince, w = 140)
+  discard unfoldButton("More &filters", sMore)
+  if sMore:
+    form(110):
+      field("&Author:"): edit(sAuthor, hint = "A name, or @name")
+      field("&Discussion:"): edit(sStory, hint = "An item's number or link")
+      field("&Points from:"): edit(sPoints, w = 90)
+      field("&Comments from:"): edit(sComments, w = 90)
+  if sError.len > 0: noticeCard(nfBan, "Not searched", sError, bkWarning)
+  row:
+    if button("&Search", isDefault = true, accent = true): submitSearch(sText)
+    if L.items.len > 0 and button("Back to results"): L.asked = true
+  if st.recent.len > 0:
+    space()
+    label("Recent searches", bold = true)
+    var gone = -1
+    for i, q in st.recent:
+      withId(i):
+        row([-1, 0, 0]):
+          if link(q):
+            sText = q
+            submitSearch(q)
+          if toolButton(nfChevronUp, "Edit this search"): sText = q
+          if toolButton(nfTimes, "Remove"): gone = i
+    if gone >= 0:
+      st.recent.delete(gone)
+      touchState()
+  endPanel()
+
+# ---- More -----------------------------------------------------------------------------------------
+
+proc morePage() =
+  scrollPage("more"):
+    heading("More", 2)
+    tableGroup("Feeds"):
+      for d in [dBest, dAsk, dShow, dJobs]:
+        if tableRow(DestNames[d], glyph = DestGlyphs[d], accessory = taChevron).clicked: dest = d
+    tableGroup("Library"):
+      if tableRow("Saved for later", glyph = nfBookmark, accessory = taChevron, count = $st.saved.len).clicked: dest = dSaved
+      if tableRow("History", glyph = nfHistory, accessory = taChevron, count = $st.readAt.len).clicked: dest = dHistory
+      if tableRow("Hidden stories", glyph = nfEyeSlash, accessory = taChevron, count = $st.hidden.len).clicked: dest = dHidden
+      discard tableRow("Kept offline", glyph = nfCloudDownload, count = $st.downloads.len)
+    tableGroup("Reader"):
+      if tableRow("Settings", glyph = nfCog, accessory = taChevron).clicked: push(Entry(kind: dkSettings))
+      if tableRow("Keyboard shortcuts", glyph = nfKeyboard, accessory = taChevron).clicked: push(Entry(kind: dkKeys))
+      if tableRow("Hacker News in the browser", glyph = nfExternalLink).clicked: discard openUrl(HnBase)
+
+# ---- a discussion ---------------------------------------------------------------------------------
+
+proc docOf(id: int): lent Doc =
+  if id notin reader.docs:
+    let src = if id == reader.id: reader.thread.root.text
+              elif id in reader.thread.items: reader.thread.items[id].text
+              else: ""
+    reader.docs[id] = parseHtml(src)
+  reader.docs[id]
+
+proc loadedUnder(id: int): int =
+  ## The replies loaded under reply `id`.
+  var stack = @[id]
+  while stack.len > 0:
+    let k = stack.pop()
+    if k notin reader.thread.items: continue
+    for c in reader.thread.items[k].kids:
+      if c in reader.thread.items:
+        inc result
+        stack.add c
+
+proc rebuildRows() =
+  ## The discussion as rows: in the order chosen, folded branches as one row, and -- with Find or
+  ## New replies on -- only what matches, with the replies above each for context.
+  template r: untyped = reader
+  r.rowsAt = version
+  r.rows.setLen 0
+  r.matches.setLen 0
+  if not r.has: return
+  let filtering = r.needle.len > 0 or r.newOnly
+  var keep, hit: HashSet[int]
+  r.newCount = 0
+  for id, it in r.thread.items:
+    if it.kind != ikComment: continue
+    let isNew = r.newSince > 0 and id > r.newSince
+    if isNew: inc r.newCount
+    if not filtering: continue
+    var m = true
+    if r.newOnly and not isNew: m = false
+    if m and r.needle.len > 0:
+      m = r.needle in it.by.toLowerAscii or docOf(id).matches(r.needle)
+    if m:
+      hit.incl id
+      var up = id
+      var hops = 0
+      while up in r.thread.items and hops < 512:
+        keep.incl up
+        up = r.thread.items[up].parent
+        inc hops
+  # depth first, without recursion
+  var stack: seq[(int, int)]
+  let top = r.thread.sortedKids(r.thread.root.kids, r.order)
+  for i in countdown(top.high, 0): stack.add (top[i], 0)
+  while stack.len > 0:
+    let (id, depth) = stack.pop()
+    let it {.cursor.} = r.thread.items[id]
+    if filtering and id notin keep: continue
+    let kids = r.thread.sortedKids(it.kids, r.order)
+    if (it.deleted or it.dead) and kids.len == 0: continue
+    var cr = CRow(id: id, depth: depth)
+    if filtering:
+      cr.context = id notin hit
+      if not cr.context: r.matches.add r.rows.len
+    elif id in st.folded:
+      cr.folded = true
+      cr.hiddenReplies = loadedUnder(id)
+    r.rows.add cr
+    if not cr.folded:
+      for i in countdown(kids.high, 0): stack.add (kids[i], depth + 1)
+  r.matchSel = clamp(r.matchSel, 0, max(0, r.matches.len - 1))
+  # the words round the rows
+  let n = r.thread.root.descendants
+  r.counts = if r.thread.root.kind == ikJob: ""
+             elif r.needle.len > 0: plural(r.matches.len, "match", "matches")
+             elif r.newOnly: plural(r.newCount, "new reply", "new replies")
+             else: plural(max(n, r.thread.items.len - r.thread.root.parts.len), "comment", "comments")
+  r.footer = plural(r.thread.items.len - r.thread.root.parts.len, "comment", "comments") & " loaded"
+  if r.thread.pending.len > 0: r.footer.add " · " & $r.thread.pending.len & " more to load"
+  if r.thread.failed.len > 0: r.footer.add " · " & $r.thread.failed.len & " unavailable"
+  if r.thread.source == srcStale or r.thread.stale > 0: r.footer.add " · Offline copy"
+
+proc takeReader() =
+  template r: untyped = reader
+  if r.job == nil or not r.job.ended: return
+  r.loading = false
+  r.feed.loading = false
+  r.feed.refreshing = false
+  if r.job.failed:
+    r.feed.error = r.job.error
+    r.job = nil
+    return
+  let t = r.job.take
+  r.job = nil
+  if not t.found:
+    if not r.has: r.feed.error = (if t.error.len > 0: t.error else: "The discussion could not be loaded.")
+    else: say("Could not refresh: " & t.error)
+    return
+  let first = not r.has
+  r.thread = t
+  r.has = true
+  r.docs.clear()
+  r.htmls.clear()
+  let story = if t.root.kind == ikComment: t.story else: t.root
+  r.title = if story.title.len > 0: story.title else: "Comment by " & t.root.by
+  if first:
+    # what is new since the last visit, then this visit is the last
+    r.newSince = st.seenMax.getOrDefault(r.id, 0)
+    var newest = 0
+    for id in t.items.keys: newest = max(newest, id)
+    if newest > 0: st.seenMax[r.id] = max(newest, r.newSince)
+    if t.root.kind != ikComment:
+      st.markRead(t.root, nowUnix())
+    touchState()
+  if t.error.len > 0 and t.source == srcStale: say("Showing the copy kept on this device.")
+  inc version
+
+proc toggleFold(id: int) =
+  if id in st.folded: st.folded.excl id else: st.folded.incl id
+  touchState()
+
+proc rowOf(id: int): int =
+  for i in 0 ..< reader.rows.len:
+    if reader.rows[i].id == id: return i
+  -1
+
+proc jumpTo(id: int) =
+  let i = rowOf(id)
+  if i >= 0: reader.feed.scrollTo(i + 1)
+
+proc showMatch(step: int) =
+  template r: untyped = reader
+  if r.matches.len == 0: return
+  r.matchSel = (r.matchSel + step + r.matches.len) mod r.matches.len
+  r.feed.scrollTo(r.matches[r.matchSel] + 1)
+
+proc readInContext(id: int) =
+  ## Leaves Find (or New replies) for the whole thread at reply `id`, its branch unfolded.
+  template r: untyped = reader
+  r.findOpen = false
+  r.find = ""
+  r.needle = ""
+  r.newOnly = false
+  var up = id
+  var hops = 0
+  while up in r.thread.items and hops < 512:
+    st.folded.excl up
+    up = r.thread.items[up].parent
+    inc hops
+  touchState()
+  rebuildRows()
+  jumpTo(id)
+
+proc htmlFor(id, part: int; blocks: openArray[Block]): lent string =
+  ## The HTML of a run of a reply's blocks, made once (again when colors, type or Find change).
+  template r: untyped = reader
+  if r.htmlsAt != themeAt:
+    r.htmlsAt = themeAt
+    r.htmls.clear()
+  let key = id * 64 + part
+  if key notin r.htmls:
+    r.htmls[key] = toHtml(blocks, htmlColors(), readPx(), st.prefs.lineSpacing, r.needle)
+  r.htmls[key]
+
+var codeLines: Table[int, seq[string]]
+
+proc body(id: int) =
+  ## A text of Hacker News laid out: its paragraphs by the kit's HTML view, each code sample in
+  ## a card with its lines counted, Wrap and Copy.
+  let d {.cursor.} = docOf(id)
+  var i = 0
+  var part = 0
+  while i < d.blocks.len:
+    if d.blocks[i].kind == bkCode:
+      let key = id * 64 + part
+      if key notin codeLines:
+        if codeLines.len > 256: codeLines.clear()
+        var ls = d.blocks[i].code.split('\n')
+        if ls.len > 1 and ls[^1].len == 0: ls.setLen(ls.len - 1)
+        codeLines[key] = ls
+      let n = codeLines[key].len
+      withId(key):
+        surfaceCard:
+          row([-1, 0, 0]):
+            label(plural(n, "line", "lines"), 0.85, color = secondaryText())
+            if toolButton("Wrap", "Fit the lines to the width", down = key notin reader.wrapOff):
+              if key in reader.wrapOff: reader.wrapOff.excl key else: reader.wrapOff.incl key
+            copyButton(d.blocks[i].code, "Copy code")
+          if key notin reader.wrapOff:
+            htmlBlock(htmlFor(id, part, d.blocks.toOpenArray(i, i)))
+          else:
+            var sel = reader.codeSel.getOrDefault(key, 0)
+            let k = key
+            let lineOf = proc (li: int; s: var string) = s.add codeLines[k][li]
+            lineView(n, lineOf, sel, height = min(dp(420), (n + 2) * (FontH + dp(3))), mono = true)
+            reader.codeSel[key] = sel
+      inc i
+    else:
+      var j = i
+      while j < d.blocks.len and d.blocks[j].kind != bkCode: inc j
+      let ev = htmlBlock(htmlFor(id, part, d.blocks.toOpenArray(i, j - 1)))
+      if ev.link.len > 0: openLink(ev.link)
+      i = j
+    inc part
+  if d.truncated: label("This text was too long and is cut here.", 0.85, color = secondaryText())
+
+proc storyHead() =
+  ## The top of a discussion: the story (or the reply opened by itself), its text, its poll.
+  template r: untyped = reader
+  let it {.cursor.} = r.thread.root
+  if it.kind == ikComment:
+    if r.thread.story.id > 0:
+      row:
+        label("A reply in", 0.85, color = secondaryText())
+        if link(r.thread.story.title): openItem(r.thread.story.id)
+    row:
+      if link(it.by): openUser(it.by)
+      label(ageText(it.time, nowUnix()), 0.85, color = secondaryText())
+      spring()
+      if it.parent > 0 and button("Parent", nfLevelUp): openItem(it.parent)
+    body(it.id)
+  else:
+    label(sourceText(it), 0.9, bold = true, color = flatInk())
+    label((if it.title.len > 0: it.title else: "(no title)"), 1.5, bold = true)
+    row:
+      if it.by.len > 0 and link(it.by): openUser(it.by)
+      label(ageText(it.time, nowUnix()) & (if it.kind != ikJob: " · " & plural(it.score, "point", "points") else: ""),
+            0.85, color = secondaryText())
+    row:
+      if it.url.len > 0 and button("Read article", nfExternalLink): openLink(it.url)
+      if toolButton(nfCopy, "Copy the discussion's link", size = 1.2): copyText(hnItemLink(it.id), "Link")
+      let a = menuButton("More", ["Vote on HN", "Reply on HN", "Search this discussion", "-",
+                                  (if st.isHidden(it.id): "Restore" else: "Hide"),
+                                  (if st.isRead(it.id): "Mark unread" else: "Mark read")])
+      case a
+      of 0, 1: discard openUrl(hnItemLink(it.id))
+      of 2:
+        sStory = $it.id
+        sKind = 1
+        sMore = true
+        dest = dSearch
+        lists[dSearch].asked = false
+        if onePane(): discard goBack()
+      of 4: toggleHidden(it)
+      of 5: toggleRead(it)
+      else: discard
+    if it.text.len > 0: body(it.id)
+    if it.parts.len > 0:
+      var total = 0
+      var all = true
+      for p in it.parts:
+        if p in r.thread.items: total += r.thread.items[p].score else: all = false
+      surfaceCard:
+        for p in it.parts:
+          if p notin r.thread.items: continue
+          let o {.cursor.} = r.thread.items[p]
+          withId(p):
+            label(parseHtml(o.text).plainText)
+            if all and total > 0:
+              row([-1, 0]):
+                meterBar(o.score / total)
+                label($o.score & " · " & $(o.score * 100 div total) & "%", 0.85, color = secondaryText())
+  separator()
+  if it.kind != ikJob:
+    row:
+      label(r.counts, 1.1, bold = true)
+      if r.needle.len == 0 and not r.newOnly:
+        if combo(["Ranked", "Newest", "Oldest"], r.order, w = 110): rebuildRows()
+      if r.newCount > 0 or r.newOnly:
+        if toolButton(plural(r.newCount, "new reply", "new replies"), "Only the replies new since your last visit",
+                      down = r.newOnly):
+          r.newOnly = not r.newOnly
+          rebuildRows()
+      spring()
+      if not r.newOnly and r.needle.len == 0 and r.rows.len > 0:
+        if toolButton(nfChevronUp, "Fold every top-level reply", size = 1.1):
+          for cr in r.rows:
+            if cr.depth == 0: st.folded.incl cr.id
+          touchState()
+        if toolButton(nfChevronDown, "Unfold all", size = 1.1):
+          for id in r.thread.items.keys: st.folded.excl id
+          touchState()
+
+proc replyRow(cr: CRow; at: int) =
+  template r: untyped = reader
+  let it {.cursor.} = r.thread.items[cr.id]
+  let deep = if isCompact(): 5 else: 10
+  let indent = min(cr.depth, deep) * 14
+  let (x0, _) = layoutOrigin()
+  let y0 = layoutY()
+  template inner: untyped =
+    row:
+      if it.deleted or it.by.len == 0: label("[deleted]", color = secondaryText())
+      elif link(it.by): openUser(it.by)
+      if it.by.len > 0 and it.by == r.thread.root.by: pill("OP", accentColor())
+      if r.newSince > 0 and it.id > r.newSince: pill("New", goodColor())
+      if link(ageText(it.time, nowUnix())): openItem(it.id)
+      if cr.folded and cr.hiddenReplies > 0:
+        label("· " & plural(cr.hiddenReplies, "reply", "replies"), 0.85, color = secondaryText())
+      spring()
+      if cr.context or r.needle.len > 0 or r.newOnly:
+        if toolButton("In context", "Read this reply in the whole thread (Ctrl+Enter)"): readInContext(it.id)
+      else:
+        if toolButton((if cr.folded: nfChevronDown else: nfChevronUp),
+                      (if cr.folded: "Unfold" else: "Fold")): toggleFold(it.id)
+      if toolButton(nfEllipsisH, "More"):
+        menuRow = it.id
+        openPopupMenu("reply", ui.lastRect.x, ui.lastRect.y + ui.lastRect.h)
+    if not cr.folded:
+      if cr.context:
+        withTheme(ui.theme): body(it.id)
+      else: body(it.id)
+  withId(cr.id):
+    if indent > 0:
+      row([indent, -1]):
+        space(0)
+        col: inner()
+      fill(rect(x0 + dp(indent) - dp(8), y0, dp(2), layoutY() - y0), mixColor(ui.theme.window, ui.theme.text, 0.14))
+    else: inner()
+    separator()
+  if r.matches.len > 0 and r.needle.len > 0 and r.matches[r.matchSel] == at:
+    fill(rect(x0 - dp(6), y0, dp(3), layoutY() - y0 - dp(6)), accentColor())
+
+proc replyMenu() =
+  ## The menu of the reply whose "More" was pressed.
+  template r: untyped = reader
+  popupMenu("reply"):
+    if menuRow in r.thread.items:
+      let it {.cursor.} = r.thread.items[menuRow]
+      if menuItem("Open comment thread"): openItem(it.id)
+      if menuItem("Go to parent", enabled = it.parent != r.id and rowOf(it.parent) >= 0): jumpTo(it.parent)
+      # the replies beside it
+      let sibs = if it.parent == r.id: r.thread.sortedKids(r.thread.root.kids, r.order)
+                 elif it.parent in r.thread.items: r.thread.sortedKids(r.thread.items[it.parent].kids, r.order)
+                 else: @[]
+      let me = sibs.find(it.id)
+      if menuItem("Previous reply beside it", enabled = me > 0): jumpTo(sibs[me - 1])
+      if menuItem("Next reply beside it", enabled = me >= 0 and me < sibs.high): jumpTo(sibs[me + 1])
+      if menuItem("Back to the story"): r.feed.scrollTo(0)
+      if menuItem("Copy text"): copyText(docOf(it.id).plainText, "Text")
+      if menuItem("Copy Hacker News link"): copyText(hnItemLink(it.id), "Link")
+      if menuItem("Open on Hacker News"): discard openUrl(hnItemLink(it.id))
+      if menuItem("Reply on HN"): discard openUrl(HnBase & "reply?id=" & $it.id)
+
+proc readerBar(compact: bool) =
+  template r: untyped = reader
+  let story = if r.has: r.thread.root else: Item(id: r.id)
+  row([0, -1, 0, 0, 0, 0, 0]):
+    if toolButton(nfArrowLeft, "Back (Esc)", size = 1.2): discard goBack()
+    col:
+      if r.has:
+        label(r.counts, 0.8, color = secondaryText())
+        label(ellipsize(r.title, max(dp(60), available() - dp(8)), style(bold = true)), bold = true)
+    if toolButton(nfSearch, "Find in this discussion (Ctrl+F)", down = r.findOpen, size = 1.2):
+      r.findOpen = not r.findOpen
+      if r.findOpen: focusOn = 3
+      else:
+        r.find = ""
+        r.needle = ""
+        r.htmls.clear()
+        rebuildRows()
+    let isStory = r.has and story.kind != ikComment
+    if not isStory: space(0)
+    elif dlId == r.id:
+      if toolButton(nfTimes, "Cancel the download", size = 1.2): dlStop.store(true)
+    elif r.id in st.downloads:
+      if toolButton(nfCheckCircle, "Kept offline: stop keeping it", size = 1.2): releaseOffline(r.id)
+    elif toolButton(nfDownload, "Download for offline reading", size = 1.2): startDownload(story)
+    if isStory:
+      if toolButton(nfBookmark, "Save (S)", down = st.isSaved(r.id), size = 1.2): toggleSaved(story)
+    else: space(0)
+    if compact: space(0)
+    elif toolButton(nfRefresh, "Refresh (R)", size = 1.2): loadReader(poRefresh)
+    if compact:
+      if toolButton(nfExternalLink, "Open on Hacker News", size = 1.2): discard openUrl(hnItemLink(r.id))
+    elif not onePane():
+      if toolButton((if focusRead: nfCompress else: nfExpand), "Focus reading (F)", down = focusRead,
+                    size = 1.2): focusRead = not focusRead
+    else: space(0)
+  if r.findOpen:
+    row([-1, 0, 0, 0]):
+      if focusOn == 3:
+        focusOn = 0
+        focusFirstText()
+      if searchBox(r.find, "Find in this discussion"): r.findTyped = ui.now
+      label((if r.matches.len > 0 and r.needle.len > 0: $(r.matchSel + 1) & " of " & $r.matches.len
+             elif r.needle.len > 0: "None" else: ""), 0.85, color = secondaryText())
+      if toolButton(nfArrowUp, "Previous match (Shift+Enter)", enabled = r.matches.len > 0): showMatch(-1)
+      if toolButton(nfArrowDown, "Next match (Enter)", enabled = r.matches.len > 0): showMatch(1)
+    # (typing rests 180 ms before the thread is searched)
+    if r.find.strip.toLowerAscii != r.needle:
+      if ui.now - r.findTyped >= 180:
+        r.needle = r.find.strip.toLowerAscii
+        r.matchSel = 0
+        r.htmls.clear()
+        rebuildRows()
+        if r.matches.len > 0: r.feed.scrollTo(r.matches[0] + 1)
+      else: wakeIn(60)
+  busyBar(r.loading and r.has, name = "Loading")
+
+proc readerPage(compact: bool) =
+  template r: untyped = reader
+  takeReader()
+  if r.has and r.rowsAt != version: rebuildRows()
+  readerBar(compact)
+  template rows: untyped =
+    let n = r.rows.len
+    let count = if r.has: n + 2 else: 0
+    r.feed.empty = ""
+    for i in feed(count, r.feed, key = "thread", rowH = 120):
+      if i == 0: storyHead()
+      elif i <= n: replyRow(r.rows[i - 1], i - 1)
+      else:
+        label(r.footer, 0.85, color = secondaryText())
+        row:
+          if r.thread.pending.len > 0 and r.budget < MaxBudget:
+            if button("Load more replies", enabled = not r.loading):
+              r.budget = min(MaxBudget, r.budget + MoreBudget)
+              loadReader()
+          if r.thread.failed.len > 0 and button("Retry unavailable replies", enabled = not r.loading):
+            loadReader(poRefresh)
+        space(dp(24))
+    if r.feed.refresh or r.feed.retry: loadReader(poRefresh)
+    # a row's top line folds or unfolds it
+    if r.feed.tapped >= 1 and r.feed.tapped <= n and r.needle.len == 0 and not r.newOnly:
+      toggleFold(r.rows[r.feed.tapped - 1].id)
+  if focusRead or ui.w > dp(1500):
+    column(maxW = 760): rows()
+  else: rows()
+  replyMenu()
+  # back where it was left
+  if r.has and not r.placed and r.rows.len > 0:
+    r.placed = true
+    if r.id in st.place: jumpTo(st.place[r.id])
+
+# ---- a profile ------------------------------------------------------------------------------------
+
+proc profilePage() =
+  template p: untyped = profile
+  if p.job != nil and p.job.ended:
+    if p.job.failed: p.page = UserPage(error: p.job.error)
+    else: p.page = p.job.take
+    p.has = true
+    p.job = nil
+  row:
+    if toolButton(nfArrowLeft, "Back (Esc)", size = 1.2): discard goBack()
+    label(p.name, bold = true)
+  scrollPage("profile"):
+    if not p.has:
+      skeletonRows(4, lines = 2, picture = false)
+    elif not p.page.found:
+      emptyState(nfUser, "No profile for " & p.name, h = 200, detail = p.page.error)
+      row:
+        if button("Edit username"):
+          sText = "@" & p.name
+          dest = dSearch
+          lists[dSearch].asked = false
+          discard goBack()
+          focusOn = 1
+    else:
+      let u {.cursor.} = p.page.user
+      heading(u.id, 1)
+      descriptionList([("Karma", $u.karma), ("Joined", ageText(u.created, nowUnix())),
+                       ("Submissions", $u.submitted.len)], columns = 3)
+      if u.about.len > 0:
+        if p.aboutAt != themeAt:
+          p.aboutAt = themeAt
+          p.about = toHtml(parseHtml(u.about).blocks, htmlColors(), readPx(), st.prefs.lineSpacing)
+        let ev = htmlBlock(p.about)
+        if ev.link.len > 0: openLink(ev.link)
+      row:
+        if button("All stories"):
+          sAuthor = u.id
+          sKind = 0
+          sText = ""
+          submitSearch("")
+        if button("All comments"):
+          sAuthor = u.id
+          sKind = 1
+          sText = ""
+          submitSearch("")
+        if toolButton(nfCopy, "Copy profile link", size = 1.2): copyText(hnUserLink(u.id), "Profile link")
+      var mutedNow = false
+      for a in st.muteAuthors:
+        if cmpIgnoreCase(a, u.id) == 0: mutedNow = true
+      var m = mutedNow
+      tableGroup(""):
+        if tableSwitch("Mute in feeds", m, subtitle = "Hides this author's stories from feeds and search results"):
+          if m: st.muteAuthors.add u.id
+          else:
+            var k = 0
+            while k < st.muteAuthors.len:
+              if cmpIgnoreCase(st.muteAuthors[k], u.id) == 0: st.muteAuthors.delete(k) else: inc k
+          rulesLoaded = false
+          touchState()
+      if p.page.recent.len > 0:
+        tableGroup("Recent"):
+          for it in p.page.recent:
+            let title = if it.kind == ikComment: parseHtml(it.text).preview(90) else: it.title
+            if tableRow(title, subtitle = (if it.kind == ikComment: "Comment" else: sourceText(it)) & " · " &
+                        ageText(it.time, nowUnix()), accessory = taChevron, key = $it.id).clicked:
+              openItem(it.id)
+
+# ---- settings -------------------------------------------------------------------------------------
+
+proc loadRules() =
+  if rulesLoaded: return
+  rulesLoaded = true
+  ruleDraft = [st.muteDomains, st.muteAuthors, st.muteWords]
+
+proc rulesChanged(): bool =
+  ruleDraft[0] != st.muteDomains or ruleDraft[1] != st.muteAuthors or ruleDraft[2] != st.muteWords
+
+proc runStore(what: int) =
+  ## The store's upkeep, on a worker; then how much it holds.
+  let path = dbPath
+  let saved = st.saved
+  storageText = "Measuring…"
+  storage = job(proc (): StorageUse =
+    let d = openStore(path)
+    defer: d.close()
+    case what
+    of 1: d.cleanTemporary(saved)
+    of 2: d.clearContent()
+    else: discard
+    d.storageUse)
+
+proc settingsPage() =
+  row:
+    if toolButton(nfArrowLeft, "Back (Esc)", size = 1.2): discard goBack()
+    label("Settings", bold = true)
+  loadRules()
+  if storage != nil and storage.ended:
+    if storage.failed: storageText = "The store could not be read: " & storage.error
+    else:
+      let u = storage.take
+      storageText = store.sizeText(u.bytes) & " · " & plural(u.items, "cached item", "cached items") & " · " &
+                    plural(u.downloads, "download", "downloads")
+    storage = nil
+  scrollPage("settings"):
+    if stateError.len > 0:
+      noticeCard(nfShield, "Reading data was not read", stateError &
+                 " Nothing is written over it until a backup is imported.", bkWarning)
+    var p = st.prefs
+    tableGroup("Appearance"):
+      settingChoice("Colors", ["System", "Light", "Dark"], p.appearance)
+      var acc = max(0, AccentNames.find(p.accent))
+      if settingCombo("Accent", AccentNames, acc): p.accent = AccentNames[acc]
+      settingToggle("Compact story rows", p.compactRows, "The source, author and age on one line")
+    tableGroup("Reading text", "Applies to stories, replies and biographies, not to the lists."):
+      case settingButtons("Presets", ["Compact", "Comfortable", "Large", "Extra large"])
+      of 1: (p.textSize, p.lineSpacing) = (90, 135)
+      of 2: (p.textSize, p.lineSpacing) = (100, 150)
+      of 3: (p.textSize, p.lineSpacing) = (118, 160)
+      of 4: (p.textSize, p.lineSpacing) = (135, 170)
+      else: discard
+      settingSlider("Type size", p.textSize, 80, 160, suffix = "%")
+      settingSlider("Line spacing", p.lineSpacing, 110, 190, suffix = "%")
+      if tableButton("Reset theme and type"): p = Prefs(appearance: 0, accent: "Amber", textSize: 100,
+          lineSpacing: 150, compactRows: p.compactRows, cacheTarget: p.cacheTarget)
+    if p != st.prefs:
+      st.prefs = p
+      st.prefs.normalize()
+      touchState()
+    tableGroup("Muted in feeds", "A domain mutes its subdomains too; paste an article's link to mute its site."):
+      segmented(["Domains", "Authors", "Title keywords"], ruleKind)
+    var before = ruleDraft[ruleKind]
+    if tagInput(ruleDraft[ruleKind], ruleText, placeholder = ["example.com", "@name", "a word"][ruleKind]):
+      # (what was typed, as a rule is kept; what is none is left out)
+      var clean: seq[string]
+      for t in ruleDraft[ruleKind]:
+        let c = cleanRule(ruleKind, t)
+        if c.len > 0 and c notin clean: clean.add c
+      if clean.len < ruleDraft[ruleKind].len and ruleDraft[ruleKind].len > before.len:
+        say(["That is not a domain.", "That is not a Hacker News name.", ""][ruleKind])
+      ruleDraft[ruleKind] = clean
+    row:
+      if button("Save filters", enabled = rulesChanged(), accent = rulesChanged()):
+        st.muteDomains = ruleDraft[0]
+        st.muteAuthors = ruleDraft[1]
+        st.muteWords = ruleDraft[2]
+        touchState()
+        say("Filters saved")
+      if button("Discard filter edits", enabled = rulesChanged()): rulesLoaded = false
+    tableGroup("Offline storage", storageText):
+      settingSlider("Items kept in the cache", p.cacheTarget, 100, 20000)
+      if tableButton("Check storage use"): runStore(0)
+      if tableButton("Clean temporary cache"): (askClear, askOpen) = (1, true)
+      if tableButton("Clear cached content", destructive = true): (askClear, askOpen) = (2, true)
+      if tableButton("Clear reading history", destructive = true): (askClear, askOpen) = (3, true)
+    if p.cacheTarget != st.prefs.cacheTarget:
+      st.prefs.cacheTarget = p.cacheTarget
+      touchState()
+    tableGroup("Reading data", "Saved, read and hidden stories, filters and preferences as JSON. " &
+               "Downloads stay with the device: a backup does not carry them."):
+      if tableButton("Copy backup"):
+        backupText = pretty(st.toJson)
+        putClipboardText(backupText)
+        say("Backup copied")
+    if backupText.len > 0:
+      editArea(backupText, lines = 5, readOnly = true)
+    label("Paste a backup to restore it:", 0.9, color = secondaryText())
+    if editArea(importText, lines = 4):
+      importReady = false
+      importNote = ""
+    row:
+      if button("Import this backup", enabled = importText.strip.len > 0):
+        var tmp = initState()
+        let err = stateFromJson(importText, tmp, downloads = false)
+        if err.len > 0:
+          importNote = err
+          importReady = false
+        else:
+          importState = tmp
+          importReady = true
+          importNote = "This backup has " & plural(tmp.saved.len, "saved story", "saved stories") & " and " &
+                       plural(tmp.readAt.len, "story", "stories") & " of history."
+      if importReady and button("Replace reading data", accent = true):
+        importState.downloads = st.downloads
+        st = importState
+        stateError = ""
+        importReady = false
+        importText = ""
+        importNote = "Reading data replaced."
+        rulesLoaded = false
+        themeKey = ""
+        touchState()
+    if importNote.len > 0: label(importNote, 0.9, color = (if importReady: goodColor() else: secondaryText()))
+    tableGroup("About"):
+      discard tableRow(AppName & " " & AppVersion, subtitle = "A Hacker News reader made with Retro Nim UI " &
+                       RetroVersion)
+      discard tableRow("Developed by Sultan Al Isaiee", subtitle = "@foxoman · www.foxoman.net")
+      if tableRow("After Ember, for FerroUI", subtitle = "github.com/FerroUI/Ember · MIT",
+                  accessory = taChevron).clicked: discard openUrl("https://github.com/FerroUI/Ember")
+      discard tableRow("Not affiliated with Hacker News or Y Combinator",
+                       subtitle = "Stories by the official API, search by Algolia")
+  let what = ["", "Clean temporary cache?", "Clear cached content?", "Clear reading history?"][askClear]
+  let detail = ["", "Unpinned stories and replies, cached searches and profiles are removed. " &
+                    "Saved stories, downloads and the feed lists stay.",
+                "Everything cached is removed, downloads too. Bookmarks stay in Saved and can be downloaded again.",
+                "Read markers, reading positions, the replies seen and recent searches are removed."][askClear]
+  case alertBox(askOpen, what, detail, ["Cancel", (if askClear == 1: "Clean" else: "Clear")], cancel = 0)
+  of 1:
+    case askClear
+    of 1: runStore(1)
+    of 2:
+      st.downloads.clear()
+      touchState()
+      runStore(2)
+    else:
+      st.clearHistory()
+      touchState()
+      say("Reading history cleared")
+  else: discard
+
+proc keysPage() =
+  row:
+    if toolButton(nfArrowLeft, "Back (Esc)", size = 1.2): discard goBack()
+    label("Keyboard shortcuts", bold = true)
+  scrollPage("keys"):
+    tableGroup("Anywhere"):
+      for (k, what) in [("Ctrl+K", "Search"), ("J / K", "The next or the previous story"),
+                        ("R", "Refresh the feed or the discussion"), ("U", "Only unread stories"),
+                        ("S", "Save or unsave the open story"), ("O", "Open the article"),
+                        ("Ctrl+Z", "Undo the last change to a story"), ("Esc", "Close Find, leave focus reading, go back")]:
+        row([-1, 0]):
+          label(what)
+          keyCaps(k)
+    tableGroup("In a discussion"):
+      for (k, what) in [("Ctrl+F", "Find in the discussion (in a library list: in the list)"),
+                        ("Enter", "The next match"), ("Shift+Enter", "The previous match"),
+                        ("Ctrl+Enter", "Read the match in the whole thread"), ("F", "Focus reading")]:
+        row([-1, 0]):
+          label(what)
+          keyCaps(k)
+
+# ---- the window -----------------------------------------------------------------------------------
+
+proc detailPage(compact: bool) =
+  case current().kind
+  of dkThread: readerPage(compact)
+  of dkProfile: profilePage()
+  of dkSettings: settingsPage()
+  of dkKeys: keysPage()
+  of dkNone:
+    # the reading desk: an unread story of the list, to start from
+    template L: untyped = lists[dest]
+    var pick = -1
+    if dest != dMore:
+      for i in L.shown:
+        if not st.isRead(L.items[i].id):
+          pick = i
+          break
+    space(dp(140))
+    centered:
+      discard icon(nfNewspaper, secondaryText(), 3.0)
+      label("Pick a story to read", 1.15, bold = true)
+      if pick >= 0:
+        label("Or start with an unread one:", 0.9, color = secondaryText())
+        if button(ellipsize(L.items[pick].title, dp(320), style(bold = true))): openFromList(dest, L.items[pick])
+
+proc listPage(showTools: bool) =
+  case dest
+  of dSearch: searchPage(showTools)
+  of dMore: morePage()
+  else: storyList(dest, showTools)
+
+proc goTo(d: Dest) =
+  if d == dest and lists[d].feed.first > 0:
+    lists[d].feed.scrollTo(0)          # (the place chosen again: its top)
+  if d != dest:
+    findOpen = false
+    findBox = ""
+    inc version
+  dest = d
+  if d == dSearch and lists[dSearch].asked and not lists[dSearch].loaded: lists[dSearch].asked = false
+
+proc keys() =
+  ## The shortcuts: after the controls, so a text box keeps its letters.
+  if hotkeyPressed("Ctrl+K"):
+    if shape() == shWide and not focusRead: focusFirstText()     # (the box in the top bar)
+    else:
+      if onePane(): (while goBack(): discard)
+      goTo(dSearch)
+      lists[dSearch].asked = false
+      focusOn = 1
+  if hotkeyPressed("Ctrl+F"):
+    if current().kind == dkThread and (not isLibrary(dest) or onePane() or reader.findOpen):
+      reader.findOpen = true
+      focusOn = 3
+    elif isLibrary(dest):
+      findOpen = true
+      inc version
+      focusOn = 2
+  if reader.findOpen and current().kind == dkThread:
+    if hotkeyPressed("Ctrl+Enter"):
+      if reader.matches.len > 0: readInContext(reader.rows[reader.matches[reader.matchSel]].id)
+    elif hotkeyPressed("Shift+Enter"): showMatch(-1)
+    elif hotkeyPressed("Enter"): showMatch(1)
+  if keyHit(KeyEsc) or backPressed():
+    if current().kind == dkThread and reader.findOpen:
+      reader.findOpen = false
+      reader.find = ""
+      reader.needle = ""
+      reader.htmls.clear()
+      rebuildRows()
+    elif findOpen:
+      findOpen = false
+      findBox = ""
+      inc version
+    elif focusRead: focusRead = false
+    elif not goBack():
+      if dest notin {dFront} and onePane(): goTo(dFront)
+  if ui.takesText or ui.mods * {CtrlPressed, AltPressed, GuiPressed} != {}: return
+  if keyHit(KeyJ): nextStory(1)
+  elif keyHit(KeyK): nextStory(-1)
+  elif keyHit(KeyU):
+    unreadOnly = not unreadOnly
+    inc version
+  elif keyHit(KeyR):
+    if current().kind == dkThread: loadReader(poRefresh)
+    elif isPublic(dest): startFeed(dest, 0, poRefresh)
+  elif keyHit(KeyS):
+    if current().kind == dkThread and reader.has and reader.thread.root.kind != ikComment:
+      toggleSaved(reader.thread.root)
+  elif keyHit(KeyO):
+    if current().kind == dkThread and reader.has:
+      let it = reader.thread.root
+      openLink(if it.url.len > 0: it.url else: hnItemLink(it.id))
+  elif keyHit(KeyF):
+    if current().kind == dkThread and not onePane(): focusRead = not focusRead
+
+proc saveNow(wait: bool) =
+  ## Writes the reader's state (and lets the cache's oldest go), off the frame.
+  if stateError.len > 0: return
+  st.trim()
+  let path = dbPath
+  let text = $st.toJson
+  let target = st.prefs.cacheTarget
+  let saved = st.saved
+  dirty = false
+  if wait:
+    try: saveAndPrune(path, text, target, saved, true)
+    except CatchableError: discard
+  else:
+    saveJob = job(proc (): bool =
+      saveAndPrune(path, text, target, saved, false)
+      true)
+
+const PhoneTabs = [dFront, dLatest, dSearch, dSaved, dMore]
+
+proc frame() =
+  applyTheme()
+  takeDownload()
+  let sh = shape()
+  var tab = max(0, PhoneTabs.find(dest))
+  if dest notin PhoneTabs: tab = 4
+  case sh
+  of shPhone, shStrip:
+    let showsDetail = current().kind != dkNone
+    template pane: untyped =
+      if showsDetail: detailPage(true) else: listPage(true)
+    var items: array[5, (string, string)]
+    for i, d in PhoneTabs: items[i] = (DestGlyphs[d], ["Home", "Latest", "Search", "Saved", "More"][i])
+    let was = tab
+    if sh == shPhone:
+      bottomNav(items, tab)
+      if tab != was:
+        (while goBack(): discard)
+        goTo(PhoneTabs[tab])
+      pane()
+    else:
+      row([64, -1]):
+        col:
+          var labels, glyphs: array[5, string]
+          for i in 0 ..< 5: (glyphs[i], labels[i]) = items[i]
+          if navRail(labels, tab, glyphs, w = 64):
+            (while goBack(): discard)
+            goTo(PhoneTabs[tab])
+        col: pane()
+  of shRail, shWide:
+    if sh == shWide and not focusRead:
+      row([-1, 340, 0, 0]):
+        row:
+          discard icon(nfFire, accentColor(), 1.4)
+          label(AppName, 1.25, bold = true)
+          label("Hacker News reader", 0.85, color = secondaryText())
+        discard searchBox(topSearch, "Search or paste an HN link")
+        if toolButton(nfRefresh, "Refresh (R)", size = 1.2):
+          if isPublic(dest): startFeed(dest, 0, poRefresh)
+        if toolButton(nfCog, "Settings", size = 1.2): push(Entry(kind: dkSettings))
+      if topSearch.len > 0 and keyHit(KeyEnter):
+        sText = topSearch
+        topSearch = ""
+        submitSearch(sText)
+    if focusRead and current().kind == dkThread:
+      detailPage(false)
+    elif sh == shWide:
+      row([172, 350, -1]):
+        col:
+          sideMenuHeader("FEEDS")
+          for d in PublicFeeds:
+            if sideMenuItem(DestNames[d], DestGlyphs[d], selected = dest == d): goTo(d)
+          sideMenuHeader("LIBRARY")
+          if sideMenuItem("Saved for later", nfBookmark, detail = (if st.saved.len > 0: $st.saved.len else: ""),
+                          selected = dest == dSaved): goTo(dSaved)
+          if sideMenuItem("History", nfHistory, selected = dest == dHistory): goTo(dHistory)
+          if sideMenuItem("Hidden stories", nfEyeSlash, selected = dest == dHidden): goTo(dHidden)
+          if sideMenuItem("Search", nfSearch, selected = dest == dSearch): goTo(dSearch)
+          if sideMenuItem("More", nfEllipsisH, selected = dest == dMore): goTo(dMore)
+        col: listPage(false)
+        col: detailPage(false)
+    else:
+      row([64, 290, -1]):
+        col:
+          const railDests = [dFront, dLatest, dBest, dAsk, dShow, dJobs, dSaved, dSearch, dMore]
+          const railNames = ["Front", "Latest", "Best", "Ask", "Show", "Jobs", "Saved", "Search", "More"]
+          var glyphs: array[railDests.len, string]
+          for i, d in railDests: glyphs[i] = DestGlyphs[d]
+          var at = railDests.find(dest)
+          if at < 0: at = railDests.high
+          let before = at
+          if navRail(railNames, at, glyphs, w = 64) and at != before: goTo(railDests[at])
+        col: listPage(true)
+        col: detailPage(false)
+  if snackbar() and undoWork != nil:
+    undoWork()
+    undoWork = nil
+  keys()
+  # the state, written a moment after its last change
+  if dirty and ui.now - dirtyAt >= 800 and (saveJob == nil or saveJob.ended): saveNow(false)
+
+# ---- start ----------------------------------------------------------------------------------------
+
+proc start() =
+  let fx = getEnv("JAMRA_FIXTURES")
+  if fx.len > 0: useFixtures(fx)
+  try:
+    let d = openStore(dbPath)
+    stateError = d.loadState(st)
+    d.close()
+  except CatchableError as e:
+    stateError = "The store could not be opened: " & e.msg
+  st.prefs.normalize()
+  # an item or a profile to open, given as the first argument
+  let args = appArguments()
+  if args.len > 0:
+    let h = parseHnLink(args[0])
+    if h.kind == lkItem: openItem(h.id)
+    elif h.kind == lkUser: openUser(h.user)
+    else:
+      try: openItem(parseInt(args[0]))
+      except ValueError: discard
+
+setLook(lookHarmony)
+autoFocus = false
+start()
+app AppName, 1440, 940, version = AppVersion, id = "net.foxoman.jamra":
+  frame()
+if dirty: saveNow(true)

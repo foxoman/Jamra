@@ -1,0 +1,8 @@
+jamra
+/jamra.exe
+nimcache/
+shots/
+*.db
+*.db-wal
+*.db-shm
+tests/tcore
