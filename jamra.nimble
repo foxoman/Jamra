@@ -1,5 +1,5 @@
 # Package
-version       = "0.2.1"
+version       = "0.3.0"
 author        = "Sultan Al Isaiee (@foxoman)"
 description   = "Jamra: a Hacker News reader made with Retro Nim UI (retroui) in its flat Harmony look"
 license       = "MIT"
@@ -12,6 +12,7 @@ requires "retroui >= 0.99.36"
 
 task test, "Run the core's tests (no window)":
   exec "nim c -r --hints:off tests/tcore.nim"
+  exec "nim c -r --hints:off tests/taccount.nim"
 
 task fixtures, "Write the recorded data again (tests/fixtures)":
   exec "python3 tools/makefixtures.py"

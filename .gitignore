@@ -8,3 +8,4 @@ shots/
 *.db-wal
 *.db-shm
 tests/tcore
+tests/taccount

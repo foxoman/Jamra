@@ -12,23 +12,23 @@
 ## Developed by Sultan Al Isaiee @foxoman -- www.foxoman.net
 
 import std/[os, strutils, tables, sets, json, atomics]
-import retroui, retroui/[feed, mobile, htmlview, jobs, native, device, system]
-import jamra/[model, hnhtml, store, repo]
+import retroui, retroui/[feed, mobile, htmlview, jobs, native, device, system, secrets]
+import jamra/[model, hnhtml, store, repo, account]
 
 const
   AppName = "Jamra"
-  AppVersion = "0.2.1"
+  AppVersion = "0.3.0"
 
 # ---- what the app keeps ---------------------------------------------------------------------------
 
 type
   Dest = enum dFront, dLatest, dBest, dAsk, dShow, dJobs, dSaved, dHistory, dHidden, dSearch, dMore
   Shape = enum shPhone, shStrip, shRail, shWide
-  DetailKind = enum dkNone, dkThread, dkProfile, dkSettings, dkKeys
+  DetailKind = enum dkNone, dkThread, dkProfile, dkSettings, dkKeys, dkWeb
   Entry = object
     kind: DetailKind
     id: int
-    user: string
+    user: string             # (a profile's name; a web page's address)
   ListState = object
     items: seq[Item]
     ids: seq[int]
@@ -134,7 +134,22 @@ var
   hexNote = ""
   sFrom, sTo = ""
   onlyDownloads = false        # (Saved shows the discussions kept offline)
-  swipe: tuple[id, x, y, mode, dx, frame: int]   # (a story being swiped: mode 1 sideways, 2 not)
+  swipe: tuple[id, x, y, mode, dx, frame: int]
+  # the member's account
+  session: Session
+  signOpen, signBusy = false
+  acctBox, pwBox, signNote = ""
+  signJob: Job[tuple[session: Session, error: string]]
+  replyOpen = false
+  replyTo = 0
+  replyIsComment = false
+  replyText, replyNote, replyUnder = ""
+  submitOpen = false
+  subTitle, subUrl, subText, subNote = ""
+  actJob: Job[string]          # (a reply, a vote or a story on its way)
+  actKind = 0                  # (1 a reply, 2 a vote, 3 a story)
+  webTitle = ""
+  webBusy = false   # (a story being swiped: mode 1 sideways, 2 not)
   focusOn = 0                  # (the box that takes the keys next: 1 the form, 2 a list's Find, 3 a discussion's)
 
 const
@@ -409,11 +424,12 @@ proc loadReader(policy = poCacheFirst) =
   reader.job = job(proc (): Discussion = loadThread(path, id, budget, policy))
 
 proc showEntry(e: Entry) =
-  leaveReader()
+  if e.kind in {dkThread, dkProfile} and not (e.kind == dkThread and e.id == reader.id): leaveReader()
   case e.kind
   of dkThread:
-    reader = Reader(id: e.id, budget: FirstBudget, order: reader.order)
-    loadReader()
+    if reader.id != e.id or not reader.has:   # (back from an article: the discussion as it was)
+      reader = Reader(id: e.id, budget: FirstBudget, order: reader.order)
+      loadReader()
   of dkProfile:
     profile = Profile(name: e.user)
     let path = dbPath
@@ -439,10 +455,14 @@ proc openUser(name: string) = push(Entry(kind: dkProfile, user: name))
 proc goBack(): bool =
   ## The page before, in the detail pane: false when there was none.
   if trail.len == 0: return false
+  if trail[^1].kind == dkWeb:
+    if webGoBack("article"): return true      # (the page before, in the web page shown)
+    webClose("article")
   leaveReader()
   trail.setLen(trail.len - 1)
   focusRead = false
-  if trail.len > 0: showEntry(trail[^1])
+  if trail.len > 0:
+    if trail[^1].kind != dkThread or trail[^1].id != reader.id: showEntry(trail[^1])
   else: reader = Reader(order: reader.order)
   ui.redraw = true
   true
@@ -458,7 +478,10 @@ proc openLink(url: string) =
   of lkItem: openItem(h.id)
   of lkUser: openUser(h.user)
   of lkNone:
-    if not openUrl(safe): copyText(safe, "Link")
+    if prefs().openLinks == 0 and "system" in webEngineNames():
+      webTitle = ""
+      push(Entry(kind: dkWeb, user: safe))
+    elif not openUrl(safe): copyText(safe, "Link")
 
 proc submitSearch(text: string) =
   ## The search box's Enter: a pasted Hacker News link opens; else the search runs.
@@ -513,6 +536,127 @@ proc submitSearch(text: string) =
     touchState()
   dest = dSearch
   startSearch(0)
+
+# ---- the member's account -------------------------------------------------------------------------
+
+proc askSignIn(why = "") =
+  signNote = why
+  pwBox = ""
+  if acctBox.len == 0: acctBox = session.user
+  signOpen = true
+  focusFirstText(inDialog = true)
+
+proc startReply(parent: int; isComment: bool; under: string) =
+  if not session.signedIn:
+    askSignIn("Sign in to reply.")
+    return
+  if replyTo != parent: replyText = ""
+  replyTo = parent
+  replyIsComment = isComment
+  replyUnder = under
+  replyNote = ""
+  replyOpen = true
+  focusFirstText(inDialog = true)
+
+proc startVote(id: int) =
+  if not session.signedIn:
+    askSignIn("Sign in to vote.")
+    return
+  if actJob != nil and actJob.running: return
+  let s = session
+  actKind = 2
+  actJob = job(proc (): string = upvote(s, id))
+
+proc signOut() =
+  session = Session()
+  deleteSecret(AppName, "hn-session")
+  deleteSecret(AppName, "hn-user")
+  say("Signed out")
+
+proc takeAccount() =
+  ## What the account's work on the workers has answered.
+  if signJob != nil and signJob.ended:
+    signBusy = false
+    if signJob.failed: askSignIn(signJob.error)
+    else:
+      let r = signJob.take
+      if r.error.len > 0: askSignIn(r.error)
+      else:
+        session = r.session
+        if not (saveSecret(AppName, "hn-session", session.cookie) and saveSecret(AppName, "hn-user", session.user)):
+          say("Signed in as " & session.user & " (until Jamra closes: the system keeps no secrets here)")
+        else: say("Signed in as " & session.user)
+    signJob = nil
+  if actJob != nil and actJob.ended:
+    let err = if actJob.failed: actJob.error else: actJob.take
+    actJob = nil
+    if err == SignedOut:
+      session.cookie = ""
+      deleteSecret(AppName, "hn-session")
+      askSignIn(SignedOut)
+    case actKind
+    of 1:
+      if err.len == 0:
+        replyText = ""
+        replyTo = 0
+        say("Posted")
+        if current().kind == dkThread: loadReader(poRefresh)
+      else:
+        replyNote = err
+        if err != SignedOut: replyOpen = true      # (what was written is still in the sheet)
+    of 2: say(if err.len == 0: "Voted up" else: err)
+    of 3:
+      if err.len == 0:
+        (subTitle, subUrl, subText) = ("", "", "")
+        say("Story submitted")
+        if dest == dLatest: startFeed(dLatest, 0, poRefresh)
+      else:
+        subNote = err
+        if err != SignedOut: submitOpen = true
+    else: discard
+    actKind = 0
+
+proc accountSheets() =
+  ## The sheets to sign in, to reply and to submit a story.
+  if beginModalSheet(signOpen, "Sign in to Hacker News", done = "Sign in",
+                     doneEnabled = acctBox.strip.len > 0 and pwBox.len > 0):
+    if signNote.len > 0: noticeCard(nfUser, "Hacker News", signNote, bkInfo)
+    form(100):
+      field("&Name:"): edit(acctBox, maxLen = 15)
+      field("&Password:"): edit(pwBox, password = true, maxLen = 72)
+    label("Your password goes to news.ycombinator.com over HTTPS, once, and is not kept. Jamra keeps " &
+          "the session Hacker News answers with, in the system's keyring, until you sign out.",
+          0.85, color = secondaryText())
+    if endModalSheet(signOpen) == shDone:
+      let (u, pw) = (acctBox.strip, pwBox)
+      pwBox = ""
+      signBusy = true
+      signJob = job(proc (): tuple[session: Session, error: string] = login(u, pw))
+    elif not signOpen: pwBox = ""
+  if beginModalSheet(replyOpen, (if replyIsComment: "Reply" else: "Add a comment"), done = "Post",
+                     doneEnabled = replyText.strip.len > 0 and actJob == nil):
+    if replyUnder.len > 0: label(replyUnder, 0.85, color = secondaryText())
+    if replyNote.len > 0: noticeCard(nfBan, "Not posted", replyNote, bkWarning)
+    editArea(replyText, lines = 9)
+    label("As " & session.user & ". A blank line starts a paragraph; *asterisks* make italics; " &
+          "lines indented two spaces are code.", 0.85, color = secondaryText())
+    if endModalSheet(replyOpen) == shDone:
+      let (s, id, isC, text) = (session, replyTo, replyIsComment, replyText)
+      actKind = 1
+      actJob = job(proc (): string = reply(s, id, isC, text))
+  if beginModalSheet(submitOpen, "Submit a story", done = "Submit",
+                     doneEnabled = subTitle.strip.len > 0 and (subUrl.strip.len > 0 or subText.strip.len > 0) and
+                                   actJob == nil):
+    if subNote.len > 0: noticeCard(nfBan, "Not submitted", subNote, bkWarning)
+    form(70):
+      field("&Title:"): edit(subTitle, maxLen = 80)
+      field("&Link:"): edit(subUrl, hint = "https://")
+    label("Or a text, for a question or a discussion:", 0.85, color = secondaryText())
+    editArea(subText, lines = 6)
+    if endModalSheet(submitOpen) == shDone:
+      let (s, t, u, x) = (session, subTitle, subUrl, subText)
+      actKind = 3
+      actJob = job(proc (): string = submit(s, t, u, x))
 
 # ---- what can be done to a story ------------------------------------------------------------------
 
@@ -864,6 +1008,16 @@ proc morePage() =
         onlyDownloads = true
         inc version
         dest = dSaved
+    tableGroup("Hacker News"):
+      if session.signedIn:
+        if tableRow(session.user, glyph = nfUser, subtitle = "Signed in", accessory = taChevron).clicked: openUser(session.user)
+        if tableRow("Submit a story", glyph = nfPlus, accessory = taChevron).clicked:
+          subNote = ""
+          submitOpen = true
+          focusFirstText(inDialog = true)
+        if tableButton("Sign out", destructive = true): signOut()
+      elif tableRow("Sign in", glyph = nfUser, subtitle = "To reply, vote and submit", accessory = taChevron).clicked:
+        askSignIn()
     tableGroup("Reader"):
       if tableRow("Settings", glyph = nfCog, accessory = taChevron).clicked: push(Entry(kind: dkSettings))
       if tableRow("Keyboard shortcuts", glyph = nfKeyboard, accessory = taChevron).clicked: push(Entry(kind: dkKeys))
@@ -1087,6 +1241,7 @@ proc storyHead() =
       if link(it.by): openUser(it.by)
       label(ageText(it.time, nowUnix()), 0.85, color = secondaryText())
       spring()
+      if button("Reply", nfComment): startReply(it.id, true, "To " & it.by)
       if it.parent > 0 and button("Parent", nfLevelUp): openItem(it.parent)
     body(it.id)
   else:
@@ -1099,11 +1254,13 @@ proc storyHead() =
     row:
       if it.url.len > 0 and button("Read article", nfExternalLink): openLink(it.url)
       if toolButton(nfCopy, "Copy the discussion's link", size = 1.2): copyText(hnItemLink(it.id), "Link")
-      let a = menuButton("More", ["Vote on HN", "Reply on HN", "Search this discussion", "Share",
+      if it.kind != ikJob and button("Reply", nfComment): startReply(it.id, false, it.title)
+      let a = menuButton("More", ["Vote up", "Open on Hacker News", "Search this discussion", "Share",
                                   (if st.isHidden(it.id): "Restore" else: "Hide"),
                                   (if st.isRead(it.id): "Mark unread" else: "Mark read")])
       case a
-      of 0, 1: discard openUrl(hnItemLink(it.id))
+      of 0: startVote(it.id)
+      of 1: discard openUrl(hnItemLink(it.id))
       of 2:
         sStory = $it.id
         sKind = 1
@@ -1198,6 +1355,8 @@ proc replyMenu() =
   popupMenu("reply"):
     if menuRow in r.thread.items:
       let it {.cursor.} = r.thread.items[menuRow]
+      if menuItem("Reply"): startReply(it.id, true, "To " & it.by & ": " & docOf(it.id).preview(120))
+      if menuItem("Vote up"): startVote(it.id)
       if menuItem("Open comment thread"): openItem(it.id)
       if menuItem("Go to parent", enabled = it.parent != r.id and rowOf(it.parent) >= 0): jumpTo(it.parent)
       # the replies beside it
@@ -1212,7 +1371,6 @@ proc replyMenu() =
       if menuItem("Copy Hacker News link"): copyText(hnItemLink(it.id), "Link")
       if menuItem("Share"): shareLink("A comment by " & it.by, hnItemLink(it.id))
       if menuItem("Open on Hacker News"): discard openUrl(hnItemLink(it.id))
-      if menuItem("Reply on HN"): discard openUrl(HnBase & "reply?id=" & $it.id)
 
 proc readerBar(compact: bool) =
   template r: untyped = reader
@@ -1423,6 +1581,8 @@ proc settingsPage() =
         if pick < AccentNames.len: p.accent = AccentNames[pick]
         elif acc >= 0: p.accent = AccentHex[acc]
       settingToggle("Compact story rows", p.compactRows, "The source, author and age on one line")
+      settingChoice("Open links", ["In Jamra", "In the browser"], p.openLinks,
+                    (if "system" in webEngineNames(): "" else: "This system has no web view: links open in the browser"))
     if p.appearance == 3 or p.accent notin AccentNames:
       # colors of the reader's own: typed, then previewed
       form(120):
@@ -1507,6 +1667,12 @@ proc settingsPage() =
       draft = prefs()
       draft.cacheTarget = p.cacheTarget
       draftOn = draft != st.prefs
+    tableGroup("Hacker News account", "The password is never kept: only the session Hacker News answers with, " &
+               "in the system's keyring. It is not in a backup."):
+      if session.signedIn:
+        discard tableRow(session.user, glyph = nfUser, subtitle = "Signed in")
+        if tableButton("Sign out", destructive = true): signOut()
+      elif tableButton(if signBusy: "Signing in…" else: "Sign in", enabled = not signBusy): askSignIn()
     tableGroup("Reading data", "Saved, read and hidden stories, filters and preferences as JSON. " &
                "Downloads stay with the device: a backup does not carry them."):
       if tableButton("Copy backup"):
@@ -1590,6 +1756,30 @@ proc keysPage() =
           label(what)
           keyCaps(k)
 
+# ---- an article, in Jamra ---------------------------------------------------------------------------
+
+proc webPage() =
+  let url = current().user
+  row([0, -1, 0, 0]):
+    if toolButton(nfArrowLeft, "Back (Esc)", size = 1.2): discard goBack()
+    col:
+      label(ellipsize((if webTitle.len > 0: webTitle else: domainOf(url)), max(dp(60), available() - dp(8)),
+                      style(bold = true)), bold = true)
+      label(domainOf(url), 0.8, color = secondaryText())
+    if toolButton(nfTimes, "Close the page", size = 1.2):
+      webClose("article")
+      trail.setLen(trail.len - 1)
+      ui.redraw = true
+    if toolButton(nfExternalLink, "Open in the browser", size = 1.2): discard openUrl(url)
+  busyBar(webBusy, name = "Loading")
+  if current().kind != dkWeb: return             # (closed this frame)
+  let ev {.cursor.} = webView(url, key = "article", engine = weSystem)
+  if ev.title != webTitle: webTitle = ev.title
+  if ev.loading != webBusy:
+    webBusy = ev.loading
+    ui.redraw = true
+  if ev.back: discard goBack()
+
 # ---- the window -----------------------------------------------------------------------------------
 
 proc detailPage(compact: bool) =
@@ -1598,6 +1788,7 @@ proc detailPage(compact: bool) =
   of dkProfile: profilePage()
   of dkSettings: settingsPage()
   of dkKeys: keysPage()
+  of dkWeb: webPage()
   of dkNone:
     # the reading desk: an unread story of the list, to start from
     template L: untyped = lists[dest]
@@ -1728,6 +1919,7 @@ proc frame() =
   applyTheme()
   takeOutside()
   takeDownload()
+  takeAccount()
   let sh = shape()
   var tab = max(0, PhoneTabs.find(dest))
   if dest notin PhoneTabs: tab = 4
@@ -1799,6 +1991,7 @@ proc frame() =
           if navRail(railNames, at, glyphs, w = 64) and at != before: goTo(railDests[at])
         col: listPage(true)
         col: detailPage(false)
+  accountSheets()
   if snackbar() and undoWork != nil:
     undoWork()
     undoWork = nil
@@ -1818,6 +2011,7 @@ proc start() =
   except CatchableError as e:
     stateError = "The store could not be opened: " & e.msg
   st.prefs.normalize()
+  session = Session(user: loadSecret(AppName, "hn-user"), cookie: loadSecret(AppName, "hn-session"))
   # an item or a profile to open, given as the first argument
   let args = appArguments()
   if args.len > 0:

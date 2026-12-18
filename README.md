@@ -46,7 +46,22 @@ It is a rebuild, in Nim, of [Ember](https://github.com/FerroUI/Ember), FerroUI's
   mute rules by domain, author and title word; storage use and cleaning; the reading data copied out
   as JSON and pasted back.
 
-Voting, replying and submitting open Hacker News in the browser: the official API is read-only.
+- **Account**: sign in to Hacker News, then reply to a story or a comment, vote up, and submit a
+  story, from Jamra's own sheets.
+- **Links** open in Jamra (the system's web view) or in the browser: Settings, Open links.
+
+### The account, plainly
+
+Hacker News has no API for signing in, replying, voting or submitting. Jamra does what every other
+client does: it posts the web site's own forms (`src/jamra/account.nim`). So:
+
+- it can stop working when Hacker News changes a page; Jamra then says what it could not find and
+  sends nothing;
+- your password goes to `https://news.ycombinator.com/login`, once, and is not kept; the session
+  Hacker News answers with is kept in the system's keyring (`retroui/secrets`) until you sign out,
+  and is not in a backup;
+- when Hacker News wants a check only its page can show, sign in once in the browser from the same
+  network and try again.
 
 ## Keys
 
@@ -73,7 +88,7 @@ names another file.
 ## Test
 
 ```sh
-nimble test                                            # the core, no window
+nimble test                                            # the core and the account, no window
 JAMRA_FIXTURES=tests/fixtures JAMRA_DATABASE=/tmp/j.db ./jamra      # the app on recorded data
 JAMRA_FIXTURES=offline ./jamra                         # ... with every request failing
 tools/shot.sh NAME 1280x860 "wait:1;click:@350,120"    # its picture, under Xvfb (shots/NAME.png)
@@ -88,6 +103,7 @@ tools/shot.sh NAME 1280x860 "wait:1;click:@350,120"    # its picture, under Xvfb
 | `src/jamra/model.nim` | items, users and search hits read tolerantly; links checked; small texts |
 | `src/jamra/hnhtml.nim` | Hacker News's HTML into a safe document, and back as the HTML the kit lays out |
 | `src/jamra/store.nim` | the reader's state as versioned JSON; the SQLite cache; downloads' pins |
+| `src/jamra/account.nim` | signing in, replying, voting, submitting: the site's own forms, read then posted |
 | `src/jamra/repo.nim` | cache first, refresh, offline; eight requests at once; threads level by level |
 | `src/jamra.nim` | the window: every control is the kit's, drawn each frame; nothing waits in a frame |
 
