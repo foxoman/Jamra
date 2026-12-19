@@ -18,7 +18,7 @@ import jamra/[model, hnhtml, store, repo, account, preview, article, watch, lang
 
 const
   AppName = "Jamra"
-  AppVersion = "0.8.10"
+  AppVersion = "0.8.11"
 
 # ---- what the app keeps ---------------------------------------------------------------------------
 
@@ -398,6 +398,46 @@ const InBrowser = defined(wasm)
   ## Jamra as a web page: a browser lets a page ask only the sites that allow it -- the Hacker
   ## News API and the search do; Hacker News's own forms (sign in, reply, vote) and other sites'
   ## pages (link cards, reader mode) do not, so those parts are left out there.
+
+# ---- a finger or a mouse, on a desktop --------------------------------------------------------------
+#
+# A phone's or a tablet's app knows a finger from a mouse by itself. A desktop's window is given
+# both as a mouse's presses, so a finger's drag selected instead of scrolling: Jamra says which it
+# is -- the reader's choice in Settings, else, on Windows, what the system shows (it hides the
+# mouse's pointer while a finger or a pen is used).
+
+when defined(windows):
+  type CursorInfo {.pure.} = object
+    cbSize, flags: uint32
+    hCursor: pointer
+    x, y: int32
+  proc GetCursorInfo(info: ptr CursorInfo): int32 {.stdcall, dynlib: "user32", importc.}
+  proc GetSystemMetrics(index: int32): int32 {.stdcall, dynlib: "user32", importc.}
+
+var pointingNow = -1      # what was last said to the kit: 0 a mouse, 1 fingers; -1 nothing yet
+
+proc followPointing() =
+  ## Says to the kit whether the screen is touched or a mouse's, when that changes.
+  when defined(android) or defined(ios) or defined(wasm): discard
+  else:
+    var want = -1
+    case prefs().pointing
+    of 1: want = 1
+    of 2: want = 0
+    else:
+      when defined(windows):
+        const SmDigitizer = 94'i32          # (SM_DIGITIZER: 0x01 a touch screen built in, 0x02 one plugged in)
+        if (GetSystemMetrics(SmDigitizer) and 0x03) != 0:
+          var ci = CursorInfo(cbSize: uint32(sizeof(CursorInfo)))
+          if GetCursorInfo(addr ci) != 0:
+            if (ci.flags and 2) != 0: want = 1        # (CURSOR_SUPPRESSED: a finger or a pen is in use)
+            elif (ci.flags and 1) != 0: want = 0      # (CURSOR_SHOWING: the mouse)
+          if want < 0 and pointingNow < 0: want = 1   # (a touch screen, nothing used yet: fingers)
+    if want >= 0 and want != pointingNow:
+      pointingNow = want
+      setTouchScreen(want == 1)
+      crumb("pointing: " & (if want == 1: "fingers" else: "a mouse"))
+      ui.redraw = true
 
 proc luminance(c: Color): float =
   (0.2126 * c.r.float + 0.7152 * c.g.float + 0.0722 * c.b.float) / 255
@@ -2446,6 +2486,9 @@ proc settingsPage() =
       settingToggle("Dark web pages", p.darkPages, "A page opened in Jamra is shown dark while Jamra is dark")
       settingChoice("Open links", ["In Jamra", "In the browser"], p.openLinks,
                     (if webHere(): "" else: "This system has no web view: links open in the browser"))
+      when not (defined(android) or defined(ios) or defined(wasm)):
+        settingChoice("Screen", ["Automatic", "Touch", "Mouse"], p.pointing,
+                      "Touch: a finger's drag scrolls. Automatic follows what you use on Windows")
     if p.appearance == 3 or p.accent notin AccentNames:
       # colors of the reader's own: typed, then previewed
       form(120):
@@ -3041,6 +3084,7 @@ proc paintWindow() =
 proc frame() =
   spot("outside")
   let began = heartbeat()
+  followPointing()
   paintWindow()
   defer:
     let took = epochTime() - began
