@@ -18,7 +18,7 @@ import jamra/[model, hnhtml, store, repo, account, preview, article, watch, lang
 
 const
   AppName = "Jamra"
-  AppVersion = "0.8.8"
+  AppVersion = "0.8.9"
 
 # ---- what the app keeps ---------------------------------------------------------------------------
 
@@ -393,6 +393,11 @@ proc onTool(caption, tip: string; on: bool; size = 1.0): bool =
   if on:
     let b = inset(ui.lastRect, max(1, dp(1)))
     roundFrame(b, float(min(b.w, b.h)) / 2, float(max(1, dp(2))), accentColor())
+
+const InBrowser = defined(wasm)
+  ## Jamra as a web page: a browser lets a page ask only the sites that allow it -- the Hacker
+  ## News API and the search do; Hacker News's own forms (sign in, reply, vote) and other sites'
+  ## pages (link cards, reader mode) do not, so those parts are left out there.
 
 proc luminance(c: Color): float =
   (0.2126 * c.r.float + 0.7152 * c.g.float + 0.0722 * c.b.float) / 255
@@ -829,6 +834,9 @@ proc submitSearch(text: string) =
 # ---- the member's account -------------------------------------------------------------------------
 
 proc askSignIn(why = "") =
+  if InBrowser:
+    say("Signing in, replying and voting need Jamra's app: a web page may not use Hacker News's forms.")
+    return
   signNote = why
   pwBox = ""
   if acctBox.len == 0: acctBox = session.user
@@ -925,7 +933,8 @@ proc takeAccount() =
 
 proc accountButton() =
   ## The account, where the page's tools are: Sign in, or the member's face with its menu.
-  if signBusy: spinner(dp(20))
+  if InBrowser: space(0)             # (no account in a web page: see `InBrowser`)
+  elif signBusy: spinner(dp(20))
   elif session.signedIn:
     if avatar(session.user, 26):
       accountFrom = ui.lastRect
@@ -1971,7 +1980,7 @@ proc body(id: int) =
       i = j
     inc part
   if d.truncated: lbl("This text was too long and is cut here.", 0.85, color = secondaryText())
-  if prefs().linkPreviews:
+  if prefs().linkPreviews and not InBrowser:
     if id notin reader.links: reader.links[id] = linksOf(d)
     for u in reader.links[id]: linkCard(u)
 
@@ -2006,7 +2015,7 @@ proc storyHead() =
       lbl(r.headLine, 0.85, color = secondaryText())
     row:
       if it.url.len > 0 and button("Read article", nfExternalLink): openLink(it.url)
-      if it.url.len > 0 and button("Reader", nfFont): openArticle(it.url)
+      if it.url.len > 0 and not InBrowser and button("Reader", nfFont): openArticle(it.url)
       if toolButton(nfCopy, "Copy the discussion's link", size = 1.2): copyText(hnItemLink(it.id), "Link")
       if it.kind != ikJob and button("Reply", nfComment): startReply(it.id, false, it.title)
       let a = menuButton("More", [(if it.id in st.voted: "Voted up" else: "Vote up"), "Open on Hacker News",
@@ -3203,10 +3212,19 @@ scheduleBackgroundCheck(if st.prefs.notifyNews: 30 else: 0)
 # (the app's own frame loop, with no `captionBar`: a flat app has no title bar of the kit's on a
 # phone or a tablet -- the page starts under the system's status bar; a desktop keeps its own)
 openApp(AppName, 1440, 940, version = AppVersion, id = "net.foxoman.jamra")
-while beginFrame():
-  if not stoppedScreen(): frame()
-  endFrame()
-  appFrameDone()
-closeApp()
-when defined(jamraCount): spotReport()
-if dirty: saveNow(true)
+when defined(wasm):
+  # (a web page runs the frames itself: one of them at a time, none in a loop of the program's)
+  webFrames(proc () =
+    if beginFrame():
+      if not stoppedScreen(): frame()
+      endFrame()
+      appFrameDone()
+    if not appRunning(): closeApp())
+else:
+  while beginFrame():
+    if not stoppedScreen(): frame()
+    endFrame()
+    appFrameDone()
+  closeApp()
+  when defined(jamraCount): spotReport()
+  if dirty: saveNow(true)

@@ -11,3 +11,5 @@ tests/tcore
 tests/taccount
 jamra-symbols/
 *.aab
+/build/
+src/build/

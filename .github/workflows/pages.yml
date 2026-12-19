@@ -1,0 +1,56 @@
+# Jamra as a web page on GitHub Pages: https://foxoman.github.io/Jamra/
+# Built from main when it is pushed, or by hand (Actions > pages > Run workflow).
+# Once, in the repository: Settings > Pages > Build and deployment > Source: GitHub Actions.
+name: pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  RETROUI_REF: v0.99.38
+  NIM_VERSION: "2.4.4"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with: { path: jamra }
+      - uses: actions/checkout@v5
+        with: { repository: foxoman/retroui, ref: "${{ env.RETROUI_REF }}", path: retroui }
+      - uses: jiro4989/setup-nim-action@v2
+        with: { nim-version: "${{ env.NIM_VERSION }}", repo-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - run: sudo apt-get update && sudo apt-get install -y clang lld
+      - name: retroui's tool
+        run: |
+          mkdir -p bin
+          nim c -d:release --hints:off -o:bin/retroweb retroui/src/retroweb.nim
+          echo "$GITHUB_WORKSPACE/bin" >> "$GITHUB_PATH"
+      - name: The page
+        working-directory: jamra
+        run: sh tools/web.sh
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: jamra/build/web
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

@@ -108,7 +108,7 @@ type
     next: Atomic[int]
     stop: ptr Atomic[bool]
 
-proc batchWorker(b: ptr Batch) {.thread.} =
+proc batchWorker(b: ptr Batch) {.gcsafe.} =
   while true:
     let i = b.next.fetchAdd(1)
     if i >= b.urls[].len: break
@@ -123,9 +123,12 @@ proc requestAll*(urls: seq[string]; stop: ptr Atomic[bool] = nil): seq[Reply] =
     result[0] = request(urls[0])
     return
   var b = Batch(urls: addr urls, replies: addr result, stop: stop)
-  var threads = newSeq[Thread[ptr Batch]](min(Workers, urls.len))
-  for t in threads.mitems: createThread(t, batchWorker, addr b)
-  joinThreads(threads)
+  when compileOption("threads"):
+    var threads = newSeq[Thread[ptr Batch]](min(Workers, urls.len))
+    for t in threads.mitems: createThread(t, batchWorker, addr b)
+    joinThreads(threads)
+  else:
+    batchWorker(addr b)      # (a web page built without threads: one after the other)
 
 # ---- one record ---------------------------------------------------------------------------------
 

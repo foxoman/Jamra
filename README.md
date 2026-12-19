@@ -1,8 +1,14 @@
 # Jamra
 
 Jamra (جمرة, "ember") is a Hacker News reader made with [Retro Nim UI](https://github.com/foxoman/retroui)
-in its flat **Harmony** look. One Nim program for Windows, macOS, Linux and Android, from a phone's
-single pane to a wide window with the feeds, the stories and the discussion side by side.
+in its flat **Harmony** look. One Nim program for Windows, macOS, Linux, Android and the web, from a
+phone's single pane to a wide window with the feeds, the stories and the discussion side by side.
+
+**[Open Jamra in your browser](https://foxoman.github.io/Jamra/)** · **[Download it](https://github.com/foxoman/Jamra/releases/latest)**
+for Windows, macOS, Linux and Android.
+
+[![build](https://github.com/foxoman/Jamra/actions/workflows/build.yml/badge.svg)](https://github.com/foxoman/Jamra/actions/workflows/build.yml)
+[![pages](https://github.com/foxoman/Jamra/actions/workflows/pages.yml/badge.svg)](https://github.com/foxoman/Jamra/actions/workflows/pages.yml)
 
 It is a rebuild, in Nim, of [Ember](https://github.com/FerroUI/Ember), FerroUI's Hacker News reader
 (see [NOTICE.md](NOTICE.md)).
@@ -111,6 +117,26 @@ sh tools/apk.sh                                        # Android: jamra.apk
 
 With a clone of retroui beside this folder (`../retroui`) that clone is used.
 
+For each system, with retroui's tools (`retrokit`, `retroapk`, `retroweb`) on the PATH:
+
+```sh
+sh tools/linux.sh       # build/linux/out: .deb, .rpm, .tar.gz with install.sh, PKGBUILD
+sh tools/windows.sh     # build/win/Jamra.exe, from Linux or macOS (zig 0.15: pip install ziglang==0.15.2)
+sh tools/mac.sh         # build/mac/Jamra.app and .zip, on a Mac (Apple silicon and Intel)
+sh tools/apk.sh         # jamra.apk (Android, arm64)
+sh tools/web.sh         # build/web: the page's folder, for any web server
+```
+
+GitHub builds all five (`.github/workflows/build.yml`) when a version's tag is pushed and puts the
+files on that tag's release; `pages.yml` puts the web page on GitHub Pages when `main` is pushed.
+
+### In a browser
+
+The web page is the same program. A browser lets a page ask only the sites that allow it, so
+there it reads -- the feeds, discussions, profiles, the search, saving and history -- and leaves
+out what needs Hacker News's own forms or other sites' pages: signing in, replying, voting, link
+cards, reader mode and the page in the app (a link opens in a new tab).
+
 The data is kept in `reader.sqlite3` in the system's folder for the app's data; `JAMRA_DATABASE`
 names another file.
 
@@ -149,8 +175,9 @@ is shown, and said to be, when the network fails.
 
 ## Not yet
 
-A build for the web; notifications and the widget on systems other than Android are the kit's
-best effort and were not tried.
+Notifications and the widget on systems other than Android are the kit's best effort and were
+not tried; the builds for Windows and macOS are made by CI and were not run by hand; an iOS build
+(it needs Apple's signing).
 
 ## Credits
 

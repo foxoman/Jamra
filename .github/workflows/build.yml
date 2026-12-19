@@ -1,60 +1,189 @@
-# Builds Jamra for Linux, Windows, macOS and Android on every tag (and by hand), and puts the
-# builds on the tag's release. Not yet run: the first run may need a path or a package put right.
+# Jamra built for every system it runs on: Linux (.deb, .rpm, .tar.gz), Windows (.exe), macOS
+# (.app, Apple silicon and Intel), Android (.apk) and the web (a page's folder, zipped).
+# Run by a version's tag (v*) -- its files go on that tag's release -- or by hand
+# (Actions > build > Run workflow: the files are the run's artifacts).
+# The web page itself is put on GitHub Pages by pages.yml.
 name: build
+
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+
+env:
+  RETROUI_REF: v0.99.38        # the Retro Nim UI release Jamra is built with
+  NIM_VERSION: "2.4.4"
+
 permissions:
-  contents: write
+  contents: read
+
 jobs:
-  desktop:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { os: ubuntu-latest, name: jamra-linux-x86_64, exe: jamra }
-          - { os: windows-latest, name: jamra-windows-x86_64.exe, exe: jamra.exe }
-          - { os: macos-latest, name: jamra-macos-arm64, exe: jamra }
-    runs-on: ${{ matrix.os }}
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+        with: { path: jamra }
+      - uses: actions/checkout@v5
+        with: { repository: foxoman/retroui, ref: "${{ env.RETROUI_REF }}", path: retroui }
       - uses: jiro4989/setup-nim-action@v2
-        with: { nim-version: "2.4.4", repo-token: "${{ secrets.GITHUB_TOKEN }}" }
-      - name: Linux libraries
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxext-dev libgl1-mesa-dev xvfb
-      - run: nimble install -y retroui
-      - run: nim c -r --hints:off tests/tcore.nim
-      - run: nim c -r --hints:off tests/taccount.nim
-      - run: nim c -d:release --hints:off -o:${{ matrix.exe }} src/jamra.nim
-      - name: Runs and rests (Linux)
-        if: runner.os == 'Linux'
-        run: JAMRA_FIXTURES=$PWD/tests/fixtures JAMRA_DATABASE=/tmp/jamra.db RETRO_SMOKE=14 xvfb-run -a ./jamra
-      - run: mv ${{ matrix.exe }} ${{ matrix.name }}
-        shell: bash
-      - uses: actions/upload-artifact@v4
-        with: { name: "${{ matrix.name }}", path: "${{ matrix.name }}" }
-      - uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/')
-        with: { files: "${{ matrix.name }}" }
+        with: { nim-version: "${{ env.NIM_VERSION }}", repo-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - name: xvfb (the app run once, without a screen)
+        run: sudo apt-get update && sudo apt-get install -y xvfb
+      - name: retroui's tool
+        run: |
+          mkdir -p bin
+          nim c -d:release --hints:off -o:bin/retrokit retroui/src/retrokit.nim
+          echo "$GITHUB_WORKSPACE/bin" >> "$GITHUB_PATH"
+      - name: Tests
+        working-directory: jamra
+        run: |
+          nim c -r --hints:off tests/tcore.nim
+          nim c -r --hints:off tests/taccount.nim
+      - name: The program and its packages
+        working-directory: jamra
+        run: sh tools/linux.sh
+      - name: It starts, and rests when nothing happens
+        working-directory: jamra
+        run: JAMRA_FIXTURES=$PWD/tests/fixtures JAMRA_DATABASE=/tmp/jamra.db RETRO_SMOKE=14 xvfb-run -a build/linux/jamra
+      - uses: actions/upload-artifact@v6
+        with:
+          name: jamra-linux
+          path: |
+            jamra/build/linux/out/*.deb
+            jamra/build/linux/out/*.rpm
+            jamra/build/linux/out/*.tar.gz
+
+  windows:
+    # (from Linux, with zig 0.15's clang, as retroui builds its own Windows programs)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with: { path: jamra }
+      - uses: actions/checkout@v5
+        with: { repository: foxoman/retroui, ref: "${{ env.RETROUI_REF }}", path: retroui }
+      - uses: jiro4989/setup-nim-action@v2
+        with: { nim-version: "${{ env.NIM_VERSION }}", repo-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - run: pip install ziglang==0.15.2
+      - name: Jamra.exe
+        working-directory: jamra
+        run: |
+          sh tools/windows.sh
+          cp build/win/Jamra.exe "build/win/Jamra-$(sh tools/version.sh)-windows-x86_64.exe"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: jamra-windows
+          path: jamra/build/win/Jamra-*-windows-x86_64.exe
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with: { path: jamra }
+      - uses: actions/checkout@v5
+        with: { repository: foxoman/retroui, ref: "${{ env.RETROUI_REF }}", path: retroui }
+      - uses: jiro4989/setup-nim-action@v2
+        with: { nim-version: "${{ env.NIM_VERSION }}", repo-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - name: retroui's tool
+        run: |
+          mkdir -p bin
+          nim c -d:release --hints:off -o:bin/retrokit retroui/src/retrokit.nim
+          echo "$GITHUB_WORKSPACE/bin" >> "$GITHUB_PATH"
+      - name: Jamra.app
+        working-directory: jamra
+        run: |
+          sh tools/mac.sh
+          cp build/mac/Jamra.zip "build/mac/Jamra-$(sh tools/version.sh)-macos-universal.zip"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: jamra-macos
+          path: jamra/build/mac/Jamra-*-macos-universal.zip
+
   android:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+        with: { path: jamra }
+      - uses: actions/checkout@v5
+        with: { repository: foxoman/retroui, ref: "${{ env.RETROUI_REF }}", path: retroui }
       - uses: jiro4989/setup-nim-action@v2
-        with: { nim-version: "2.4.4", repo-token: "${{ secrets.GITHUB_TOKEN }}" }
+        with: { nim-version: "${{ env.NIM_VERSION }}", repo-token: "${{ secrets.GITHUB_TOKEN }}" }
       - run: sudo apt-get update && sudo apt-get install -y clang lld
-      - run: nimble install -y retroui
-      # (signed with your own key when the repository has the two secrets; else retroapk's debug key)
-      - name: The signing key
-        env: { KEY: "${{ secrets.ANDROID_KEY_PEM }}", CERT: "${{ secrets.ANDROID_CERT_DER_BASE64 }}" }
+      - name: retroui's tool
         run: |
-          if [ -n "$KEY" ]; then printf '%s' "$KEY" > key.pem; printf '%s' "$CERT" | base64 -d > cert.der; fi
-      - run: |
-          if [ -f key.pem ]; then sh tools/apk.sh --key:key.pem --cert:cert.der; else sh tools/apk.sh; fi
-      - uses: actions/upload-artifact@v4
-        with: { name: jamra-android-arm64.apk, path: jamra.apk }
-      - uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/')
-        with: { files: jamra.apk }
+          mkdir -p bin
+          nim c -d:release --hints:off -o:bin/retroapk retroui/src/retroapk.nim
+          echo "$GITHUB_WORKSPACE/bin" >> "$GITHUB_PATH"
+      # (signed with your own key when the repository has the two secrets -- an update installs
+      # over the app only when it is signed with the same key --; else with a key made for this run)
+      - name: The signing key
+        working-directory: jamra
+        env:
+          KEY: ${{ secrets.ANDROID_KEY_PEM }}
+          CERT: ${{ secrets.ANDROID_CERT_DER_BASE64 }}
+        run: |
+          if [ -n "$KEY" ]; then
+            umask 077
+            printf '%s\n' "$KEY" > "$RUNNER_TEMP/key.pem"
+            printf '%s' "$CERT" | base64 -d > "$RUNNER_TEMP/cert.der"
+          fi
+      - name: Jamra.apk
+        working-directory: jamra
+        run: |
+          if [ -f "$RUNNER_TEMP/key.pem" ]; then
+            sh tools/apk.sh --key:"$RUNNER_TEMP/key.pem" --cert:"$RUNNER_TEMP/cert.der"
+          else
+            echo "no ANDROID_KEY_PEM secret: signed with a key made for this run (it will not install over another build)"
+            sh tools/apk.sh
+          fi
+          mkdir -p build/android
+          cp jamra.apk "build/android/Jamra-$(sh tools/version.sh)-android-arm64.apk"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: jamra-android
+          path: jamra/build/android/*.apk
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with: { path: jamra }
+      - uses: actions/checkout@v5
+        with: { repository: foxoman/retroui, ref: "${{ env.RETROUI_REF }}", path: retroui }
+      - uses: jiro4989/setup-nim-action@v2
+        with: { nim-version: "${{ env.NIM_VERSION }}", repo-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - run: sudo apt-get update && sudo apt-get install -y clang lld
+      - name: retroui's tool
+        run: |
+          mkdir -p bin
+          nim c -d:release --hints:off -o:bin/retroweb retroui/src/retroweb.nim
+          echo "$GITHUB_WORKSPACE/bin" >> "$GITHUB_PATH"
+      - name: The page
+        working-directory: jamra
+        run: |
+          sh tools/web.sh
+          (cd build/web && zip -qr "../Jamra-$(sh ../../tools/version.sh)-web.zip" .)
+      - uses: actions/upload-artifact@v6
+        with:
+          name: jamra-web
+          path: jamra/build/Jamra-*-web.zip
+
+  release:
+    # a tag: one release with every file that was built (a system that failed says why in its log)
+    if: ${{ always() && github.ref_type == 'tag' }}
+    needs: [linux, windows, macos, android, web]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with: { path: dist, merge-multiple: true }
+      - run: ls -l dist
+      - uses: softprops/action-gh-release@v3
+        with:
+          files: dist/*
+          generate_release_notes: true
