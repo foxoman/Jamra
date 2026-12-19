@@ -18,7 +18,7 @@ import jamra/[model, hnhtml, store, repo, account, preview, article, watch, lang
 
 const
   AppName = "Jamra"
-  AppVersion = "0.8.6"
+  AppVersion = "0.8.7"
 
 # ---- what the app keeps ---------------------------------------------------------------------------
 
@@ -387,7 +387,7 @@ proc ageKept(id: int; time: int64): lent string =
 proc onTool(caption, tip: string; on: bool; size = 1.0): bool =
   ## A tool button that is switched on or off: on, a ring of the accent round its face (the kit's
   ## `down` draws 3.1's dithering there, which is not this look's).
-  result = toolButton(caption, tip, size = size)
+  result = toolButton(caption, tip, size = size, checked = on)   # (its glyph in the accent, pressed to a screen reader)
   if on:
     let b = inset(ui.lastRect, max(1, dp(1)))
     roundFrame(b, float(min(b.w, b.h)) / 2, float(max(1, dp(2))), accentColor())
@@ -468,12 +468,8 @@ proc htmlColors(): HtmlColors =
 proc readBlock(html: string): HtmlEvent {.discardable.} =
   ## A text of Hacker News laid out: left to right whatever the interface's side is (it is
   ## written in English; in an Arabic interface its words would else be set from the right).
-  ## (the kit's `htmlView` keeps its sides by itself; its `htmlBlock`, as of 0.99.36, does not)
-  if not ui.rtl: return htmlBlock(html)
-  let (x0, _) = layoutOrigin()
-  beginKeepSides(rect(x0, layoutY(), available(), dp(8)))
-  result = htmlBlock(html)
-  endKeepSides()
+  ## (the kit's `htmlBlock` keeps its own sides since 0.99.38)
+  htmlBlock(html)
 
 proc readPx(): int = BaseReadPx * prefs().textSize div 100
 
@@ -744,7 +740,7 @@ proc applyNavigation() =
 proc webHere(): bool =
   ## This system can show a web page inside the app: Android's and iOS's own web view (reached
   ## through the system), or an engine the kit found on a desktop.
-  useSystemWebView or "system" in webEngineNames() or getEnv("JAMRA_FORCE_WEB") == "1"   # (the last: a test's)
+  webAvailable() or getEnv("JAMRA_FORCE_WEB") == "1"   # (the last: a test's)
 
 proc openLink(url: string) =
   ## A link in a text: Hacker News's own items and profiles open here, the rest in the browser.
@@ -2203,20 +2199,9 @@ proc readerBar(compact: bool) =
     elif toolButton(nfDownload, "Download for offline reading", size = 1.2): startDownload(story)
     if isStory:
       let saved = st.isSaved(r.id)
-      # (the button's face is the kit's, as its neighbors'; its bookmark is drawn here, in the
-      # accent with a ring round the face once the story is saved -- `down` gave the pressed
-      # face's dithering, which is not this look's)
       if saved:
-        if toolButton(" ", "Saved: tap to remove (S)", size = 1.2): toggleSaved(story)
-      elif toolButton(" ", "Save for later (S)", size = 1.2): toggleSaved(story)
-      block:
-        let b = ui.lastRect
-        let gs = style(size = 1.2)
-        let c = if saved: accentColor() else: ui.theme.text
-        text(b.x + (b.w - textWidth(nfBookmark, gs)) div 2, b.y + (b.h - lineHeight(gs)) div 2, nfBookmark, c, gs)
-        if saved:
-          let f = inset(b, max(1, dp(1)))
-          roundFrame(f, float(min(f.w, f.h)) / 2, float(max(1, dp(2))), accentColor())
+        if onTool(nfBookmark, "Saved: tap to remove (S)", true, 1.2): toggleSaved(story)
+      elif onTool(nfBookmark, "Save for later (S)", false, 1.2): toggleSaved(story)
     else: space(0)
     if compact: space(0)
     elif toolButton(nfRefresh, "Refresh (R)", size = 1.2): loadReader(poRefresh)
@@ -2826,7 +2811,7 @@ proc keys() =
     elif focusRead: focusRead = false
     elif not goBack():
       if dest notin {dFront} and onePane(): goTo(dFront)
-  if ui.takesText or ui.mods * {CtrlPressed, AltPressed, GuiPressed} != {}: return
+  if typing() or ui.mods * {CtrlPressed, AltPressed, GuiPressed} != {}: return
   if keyHit(KeyJ): nextStory(1)
   elif keyHit(KeyK): nextStory(-1)
   elif keyHit(KeyU): setUnreadOnly(not unreadOnly)
