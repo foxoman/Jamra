@@ -124,6 +124,7 @@ sh tools/linux.sh       # build/linux/out: .deb, .rpm, .tar.gz with install.sh, 
 sh tools/windows.sh     # build/win/Jamra.exe, from Linux or macOS (zig 0.15: pip install ziglang==0.15.2)
 sh tools/mac.sh         # build/mac/Jamra.app and .zip, on a Mac (Apple silicon and Intel)
 sh tools/apk.sh         # jamra.apk (Android, arm64)
+sh tools/termux.sh      # build/termux/jamra_VERSION_aarch64.deb (Termux, on Termux:X11)
 sh tools/web.sh         # build/web: the page's folder, for any web server
 ```
 

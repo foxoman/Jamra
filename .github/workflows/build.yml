@@ -1,5 +1,5 @@
 # Jamra built for every system it runs on: Linux (.deb, .rpm, .tar.gz), Windows (.exe), macOS
-# (.app, Apple silicon and Intel), Android (.apk) and the web (a page's folder, zipped).
+# (.app, Apple silicon and Intel), Android (.apk), Termux (.deb) and the web (a page's folder, zipped).
 # Run by a version's tag (v*) -- its files go on that tag's release -- or by hand
 # (Actions > build > Run workflow: the files are the run's artifacts).
 # The web page itself is put on GitHub Pages by pages.yml.
@@ -141,10 +141,17 @@ jobs:
           fi
           mkdir -p build/android
           cp jamra.apk "build/android/Jamra-$(sh tools/version.sh)-android-arm64.apk"
+      # (Termux: the same program run from Termux's shell, its window on Termux:X11; built with
+      # the sysroot the APK's build has just unpacked)
+      - name: Jamra's Termux package
+        working-directory: jamra
+        run: sh tools/termux.sh
       - uses: actions/upload-artifact@v6
         with:
           name: jamra-android
-          path: jamra/build/android/*.apk
+          path: |
+            jamra/build/android/*.apk
+            jamra/build/termux/*.deb
 
   web:
     runs-on: ubuntu-latest

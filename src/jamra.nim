@@ -18,7 +18,7 @@ import jamra/[model, hnhtml, store, repo, account, preview, article, watch, lang
 
 const
   AppName = "Jamra"
-  AppVersion = "0.8.9"
+  AppVersion = "0.8.10"
 
 # ---- what the app keeps ---------------------------------------------------------------------------
 
