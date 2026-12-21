@@ -117,19 +117,36 @@ sh tools/apk.sh                                        # Android: jamra.apk
 
 With a clone of retroui beside this folder (`../retroui`) that clone is used.
 
-For each system, with retroui's tools (`retrokit`, `retroapk`, `retroweb`) on the PATH:
+For each system, with retroui's tools (`retrokit`, `retroapk`, `retroweb`, `retroios`) on the PATH:
 
 ```sh
-sh tools/linux.sh       # build/linux/out: .deb, .rpm, .tar.gz with install.sh, PKGBUILD
-sh tools/windows.sh     # build/win/Jamra.exe, from Linux or macOS (zig 0.15: pip install ziglang==0.15.2)
-sh tools/mac.sh         # build/mac/Jamra.app and .zip, on a Mac (Apple silicon and Intel)
-sh tools/apk.sh         # jamra.apk (Android, arm64)
-sh tools/termux.sh      # build/termux/jamra_VERSION_aarch64.deb (Termux, on Termux:X11)
-sh tools/web.sh         # build/web: the page's folder, for any web server
+sh tools/linux.sh            # build/linux/out: .deb, .rpm, .tar.gz with install.sh, PKGBUILD
+sh tools/linux.sh arm64      # the same for arm64, from any machine (zig 0.15)
+sh tools/windows.sh          # build/win-x86_64/Jamra.exe, from Linux or macOS (zig 0.15)
+sh tools/windows.sh arm64    # build/win-arm64/Jamra.exe (Windows on Arm)
+sh tools/mac.sh              # build/mac/Jamra.app and .zip, on a Mac (Apple silicon and Intel)
+sh tools/ios.sh              # build/ios/Jamra.ipa and the Simulator's app, on a Mac with Xcode
+sh tools/apk.sh              # jamra.apk (Android, arm64; --abi:x86_64 for the other)
+sh tools/termux.sh           # build/termux/jamra-termux_VERSION_aarch64.deb (Termux, on Termux:X11)
+sh tools/bsd.sh freebsd      # build/freebsd/...tar.gz (or netbsd), from Linux or macOS (zig 0.15)
+sh tools/web.sh              # build/web: the page's folder, for any web server
 ```
 
-GitHub builds all five (`.github/workflows/build.yml`) when a version's tag is pushed and puts the
-files on that tag's release; `pages.yml` puts the web page on GitHub Pages when `main` is pushed.
+zig 0.15 is `pip install ziglang==0.15.2`. The version is written once, in `jamra.nimble`.
+
+GitHub builds all of them (`.github/workflows/build.yml`) when a version's tag is pushed and puts
+the files on that tag's release; `pages.yml` puts the web page on GitHub Pages when `main` is
+pushed (once, in the repository: Settings > Pages > Source: GitHub Actions).
+
+| System | Processors | Tried |
+|---|---|---|
+| Linux | x86_64, arm64 | x86_64 run; arm64 built |
+| Android, Termux | arm64, x86_64 | arm64 on a tablet; x86_64 and Termux built |
+| Windows | x86_64, arm64 | built, x86_64 run by hand |
+| macOS | Apple silicon, Intel | built by CI |
+| iOS | arm64 | not yet built or run; not signed |
+| FreeBSD 14, NetBSD 10 | x86_64 | built, not run |
+| The web | any browser | run in Chrome |
 
 ### In a browser
 
@@ -177,8 +194,8 @@ is shown, and said to be, when the network fails.
 ## Not yet
 
 Notifications and the widget on systems other than Android are the kit's best effort and were
-not tried; the builds for Windows and macOS are made by CI and were not run by hand; an iOS build
-(it needs Apple's signing).
+not tried; most of the builds are made by CI and not run by hand (the table under "Build" says which); OpenBSD
+(no compiler here builds for it from another system); a signed iOS build (it needs Apple's signing).
 
 ## Credits
 

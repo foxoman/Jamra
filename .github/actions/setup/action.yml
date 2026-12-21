@@ -1,0 +1,53 @@
+# What every build of Jamra needs: Retro Nim UI's sources beside Jamra's (../retroui), Nim, and
+# the kit's tools asked for, on the PATH. Jamra itself is checked out into `jamra` before this.
+name: Jamra's build tools
+inputs:
+  retroui:
+    description: the Retro Nim UI release (a tag)
+    required: true
+  nim:
+    description: Nim's version
+    default: "2.4.4"
+  tools:
+    description: the kit's tools to build, by their names with spaces between (retrokit retroapk retroweb retroios)
+    default: ""
+  zig:
+    description: "'true': zig 0.15, for the builds made for another system"
+    default: "false"
+  token:
+    description: the workflow's token (for Nim's download)
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v5
+      with:
+        repository: foxoman/retroui
+        ref: ${{ inputs.retroui }}
+        path: retroui
+    - uses: jiro4989/setup-nim-action@v2
+      id: nim
+      continue-on-error: true      # (a download cut off: tried once more below)
+      with:
+        nim-version: ${{ inputs.nim }}
+        repo-token: ${{ inputs.token }}
+    - uses: jiro4989/setup-nim-action@v2
+      if: steps.nim.outcome == 'failure'
+      with:
+        nim-version: ${{ inputs.nim }}
+        repo-token: ${{ inputs.token }}
+    - name: zig 0.15
+      if: inputs.zig == 'true'
+      shell: bash
+      run: |
+        python3 -m pip install --user --break-system-packages ziglang==0.15.2 || python3 -m pip install --user ziglang==0.15.2
+        echo "RETRO_ZIG=$(python3 -c 'import ziglang, os; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')" >> "$GITHUB_ENV"
+    - name: The kit's tools
+      if: inputs.tools != ''
+      shell: bash
+      run: |
+        mkdir -p "$GITHUB_WORKSPACE/bin"
+        for t in ${{ inputs.tools }}; do
+          nim c -d:release --hints:off -o:"$GITHUB_WORKSPACE/bin/$t" "retroui/src/$t.nim"
+        done
+        echo "$GITHUB_WORKSPACE/bin" >> "$GITHUB_PATH"

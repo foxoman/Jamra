@@ -18,7 +18,12 @@ import jamra/[model, hnhtml, store, repo, account, preview, article, watch, lang
 
 const
   AppName = "Jamra"
-  AppVersion = "0.8.12"
+  AppVersion = block:
+    ## (the version, as jamra.nimble has it: written in one place)
+    var v = ""
+    for line in staticRead("../jamra.nimble").splitLines:
+      if line.startsWith("version"): v = line.split('"')[1]
+    v
 
 # ---- what the app keeps ---------------------------------------------------------------------------
 

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Jamra for Termux (aarch64): a program run from Termux's shell, its window on Termux:X11, and
-# its package build/termux/jamra_VERSION_aarch64.deb (pkg install ./jamra_..._aarch64.deb).
+# its package build/termux/jamra-termux_VERSION_aarch64.deb (pkg install ./jamra-termux_..._aarch64.deb).
 #
 # Built from Linux or macOS with clang + lld and the Android sysroot retroapk carries (unpacked
 # into ~/.retro/android-sysroot the first time retroapk builds an APK; RETRO_SYSROOT_DIR names
@@ -73,5 +73,5 @@ Description: A Hacker News reader
  Jamra reads Hacker News: feeds, discussions, search, saved and offline
  stories, an account. Made with Retro Nim UI; its window opens on Termux:X11.
 EOF
-dpkg-deb --root-owner-group -Zxz --build "$pkg" "$out/jamra_${v}_aarch64.deb" > /dev/null
-ls -l "$out/jamra_${v}_aarch64.deb"
+dpkg-deb --root-owner-group -Zxz --build "$pkg" "$out/jamra-termux_${v}_aarch64.deb" > /dev/null
+ls -l "$out/jamra-termux_${v}_aarch64.deb"
