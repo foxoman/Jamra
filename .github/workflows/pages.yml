@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 env:
-  RETROUI_REF: v0.99.38
+  RETROUI_REF: v0.99.42
   NIM_VERSION: "2.4.4"
 
 permissions:
