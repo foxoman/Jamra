@@ -392,6 +392,18 @@ proc followPointing() =
       crumb("pointing: " & (if want == 1: "fingers" else: "a mouse"))
       ui.redraw = true
 
+var
+  voteBack = false                 # (the vote asked for takes one back)
+  selectOpen = false               # (the sheet a text is selected in)
+  selectTitle, selectText = ""
+  linksOpen = false                # (the sheet of a reply's links)
+  linkChoices, linkShown: seq[string]
+
+proc selectFrom(title, text: string) =
+  selectTitle = title
+  selectText = text
+  selectOpen = true
+
 proc luminance(c: Color): float =
   (0.2126 * c.r.float + 0.7152 * c.g.float + 0.0722 * c.b.float) / 255
 
@@ -762,8 +774,11 @@ proc openLink(url: string) =
   of lkItem: openItem(h.id)
   of lkUser: openUser(h.user)
   of lkNone:
-    # (Hacker News's own pages always in Jamra; the rest as the reader chose)
-    if (prefs().openLinks == 0 or domainOf(safe) == "news.ycombinator.com") and webHere():
+    # (Hacker News's own pages always in Jamra; the rest as the reader chose -- but a file, which
+    # a page's view does not show, goes to the system: its viewer, or the browser's download)
+    if isFileLink(safe):
+      if openUrl(safe): say("Opened outside Jamra: " & domainOf(safe)) else: copyText(safe, "Link")
+    elif (prefs().openLinks == 0 or domainOf(safe) == "news.ycombinator.com") and webHere():
       webTitle = ""
       webCard = (true, safe, domainOf(safe), 0, 0, 0)       # (over the page it was opened from, which stays as it is)
       ui.redraw = true
@@ -855,9 +870,10 @@ proc startVote(id: int) =
     return
   if actJob != nil and actJob.running: return
   voteId = id
-  let s = session
+  voteBack = id in st.voted           # (voted already: the vote is taken back)
+  let (s, back) = (session, voteBack)
   actKind = 2
-  actJob = job(proc (): string = upvote(s, id))
+  actJob = job(proc (): string = (if back: unvote(s, id) else: upvote(s, id)))
 
 proc signOut() =
   moment = (3, ui.now, session.user)
@@ -904,10 +920,11 @@ proc takeAccount() =
         if err != SignedOut: replyOpen = true      # (what was written is still in the sheet)
     of 2:
       if err.len == 0:
-        st.voted.incl voteId
+        if voteBack: st.voted.excl voteId else: st.voted.incl voteId
         touchState()
         haptic(hSuccess)
-      say(if err.len == 0: "Voted up" else: err)
+        rowTexts.clear()
+      say(if err.len > 0: err elif voteBack: "Vote taken back" else: "Voted up")
     of 4:
       if err.len == 0:
         say("Deleted")
@@ -1026,6 +1043,24 @@ proc accountMoment() =
   popLayer()
   if not still or moment.kind != 1: wakeIn(16)
   ui.redraw = true
+
+proc textSheets() =
+  ## A text to select from -- a reply's or a story's, in a box of the system's kind: its words
+  ## are selected with the mouse or a finger's handles and copied -- and the links of a reply,
+  ## to choose one of (a finger finds a line of a list sooner than a word in a text).
+  if beginModalSheet(selectOpen, "Select text", done = "Copy all"):
+    if selectTitle.len > 0: label(selectTitle, 0.85, color = secondaryText())
+    editArea(selectText, lines = (if onePane(): 12 else: 16), readOnly = true)
+    label("Select with the mouse, or hold a finger on a word. Copy all takes the whole text.", 0.85,
+          color = secondaryText())
+    if endModalSheet(selectOpen) == shDone: copyText(selectText, "Text")
+  if linksOpen or linkShown.len > 0:
+    if linksOpen and linkShown.len != linkChoices.len:
+      linkShown.setLen 0
+      for l in linkChoices: linkShown.add (if l.len > 64: l[0 .. 60] & "…" else: l)
+    let c = actionSheet(linksOpen, "Links in this comment", linkShown, message = "")
+    if c >= 0 and c < linkChoices.len: openLink(linkChoices[c])
+    if not linksOpen: linkShown.setLen 0
 
 proc accountSheets() =
   ## The sheets to sign in, to reply and to submit a story.
@@ -2011,13 +2046,20 @@ proc storyHead() =
       if it.url.len > 0 and not InBrowser and button("Reader", nfFont): openArticle(it.url)
       if toolButton(nfCopy, "Copy the discussion's link", size = 1.2): copyText(hnItemLink(it.id), "Link")
       if it.kind != ikJob and button("Reply", nfComment): startReply(it.id, false, it.title)
-      let a = menuButton("More", [(if it.id in st.voted: "Voted up" else: "Vote up"), "Open on Hacker News",
+      if it.kind != ikJob and not InBrowser:
+        if actJob != nil and actKind == 2 and voteId == it.id: spinner(dp(16))
+        elif it.id in st.voted:
+          if onTool(nfArrowUp, "Voted up: tap to take it back", true, 1.2): startVote(it.id)
+        elif toolButton(nfArrowUp, "Vote up", size = 1.2): startVote(it.id)
+      let a = menuButton("More", [(if it.text.len > 0: "Select text" else: "Copy the title"), "Open on Hacker News",
                                   "Search this discussion", "Share",
                                   (if st.isHidden(it.id): "Restore" else: "Hide"),
                                   (if st.isRead(it.id): "Mark unread" else: "Mark read"),
                                   (if it.id in followed: "Unfollow" else: "Follow")])
       case a
-      of 0: startVote(it.id)
+      of 0:
+        if it.text.len > 0: selectFrom(it.title, docOf(it.id).plainText)
+        else: copyText(it.title, "Title")
       of 1: discard openUrl(hnItemLink(it.id))
       of 2:
         sStory = $it.id
@@ -2103,6 +2145,12 @@ proc replyRow(cr: CRow; at: int) =
       if cr.folded and cr.hiddenReplies > 0:
         label("· " & plural(cr.hiddenReplies, "reply", "replies"), 0.85, color = secondaryText())
       spring()
+      if not it.deleted and it.by.len > 0 and not InBrowser:
+        # (the member's vote, where it is seen: an arrow in the accent once given)
+        if actJob != nil and actKind == 2 and voteId == it.id: spinner(dp(16))
+        elif it.id in st.voted:
+          if onTool(nfArrowUp, "Voted up: tap to take it back", true): startVote(it.id)
+        elif toolButton(nfArrowUp, "Vote up"): startVote(it.id)
       if cr.context or r.needle.len > 0 or r.newOnly or r.onlyBy.len > 0:
         if toolButton("In context", "Read this reply in the whole thread (Ctrl+Enter)"): readInContext(it.id)
       else:
@@ -2125,6 +2173,12 @@ proc replyRow(cr: CRow; at: int) =
     space(dp(10))
   # the lines: those that pass by to a reply further down, and this reply's own, into its bubble
   let y1 = layoutY()
+  # a reply held (a finger kept on it, a right click): its menu, where the pointer is
+  if ui.rpressed and canInput() and not it.deleted and
+     mouseIn(rect(x0 + d * dp(step), y0, layoutWidth() - d * dp(step), y1 - y0 - dp(10))):
+    ui.rpressed = false
+    menuRow = it.id
+    openPopupMenu("reply", ui.mx, ui.my)
   let ink = mixColor(ui.theme.window, ui.theme.text, 0.2)
   let w = max(1, dp(2))
   for L in 1 .. d:
@@ -2147,6 +2201,13 @@ proc replyMenu() =
     if menuRow in r.thread.items:
       let it {.cursor.} = r.thread.items[menuRow]
       if menuItem("Reply"): startReply(it.id, true, "To " & it.by & ": " & docOf(it.id).preview(120))
+      if menuItem(if it.id in st.voted: "Take my vote back" else: "Vote up"): startVote(it.id)
+      if menuItem("Select text"): selectFrom("A comment by " & it.by, docOf(it.id).plainText)
+      if menuItem("Copy text"): copyText(docOf(it.id).plainText, "Text")
+      let links = docOf(it.id).linksOf(12)
+      if menuItem("Links in this comment", enabled = links.len > 0):
+        linkChoices = links
+        linksOpen = true
       if session.signedIn and it.by == session.user:
         if menuItem("Edit"):
           replyEdit = true
@@ -2165,7 +2226,6 @@ proc replyMenu() =
       if menuItem("Only this author", enabled = it.by.len > 0):
         r.onlyBy = it.by
         inc version
-      if menuItem("Vote up"): startVote(it.id)
       if menuItem("Open comment thread"): openItem(it.id)
       if menuItem("Go to parent", enabled = it.parent != r.id and rowOf(it.parent) >= 0): jumpTo(it.parent)
       # the replies beside it
@@ -2176,7 +2236,6 @@ proc replyMenu() =
       if menuItem("Previous reply beside it", enabled = me > 0): jumpTo(sibs[me - 1])
       if menuItem("Next reply beside it", enabled = me >= 0 and me < sibs.high): jumpTo(sibs[me + 1])
       if menuItem("Back to the story"): r.feed.scrollTo(0)
-      if menuItem("Copy text"): copyText(docOf(it.id).plainText, "Text")
       if menuItem("Copy Hacker News link"): copyText(hnItemLink(it.id), "Link")
       if menuItem("Share"): shareLink("A comment by " & it.by, hnItemLink(it.id))
       if menuItem("Open on Hacker News"): discard openUrl(hnItemLink(it.id))
@@ -3012,6 +3071,7 @@ proc takeOutside() =
 
 var
   wasPaused = false
+  themeCheckAt = 0
 
 proc heartbeat(): float =
   ## For the report: Jamra going to the background and coming back, so a freeze can be told from
@@ -3025,6 +3085,17 @@ proc heartbeat(): float =
       rowTexts.clear()
       rowHeights.clear()
     crumb(if ui.paused: "to the background" else: "back to the front")
+    if not ui.paused:
+      # back: the system's look may have been changed meanwhile. It is asked again now, and once
+      # more when the kit's own keeping of it (5 s) is over -- Jamra at rest draws no frame that
+      # would notice by itself
+      darkAt = 0
+      themeCheckAt = ui.now + 5300
+      wakeIn(5400)
+  if themeCheckAt > 0 and ui.now >= themeCheckAt:
+    themeCheckAt = 0
+    darkAt = 0
+    ui.redraw = true
 
 proc paintWindow() =
   ## The window's own color under everything, opaque: on Android a system view (a web page) lies
@@ -3135,6 +3206,7 @@ proc frame() =
   spot("pages")
   edgeBack()
   accountSheets()
+  textSheets()
   accountMenu()
   accountMoment()
   if snackbar() and undoWork != nil:
@@ -3186,6 +3258,8 @@ proc start() =
   if fx.len > 0:
     # (on recorded data there is no site to sign in to: a member for the pictures, and a moment)
     let who = getEnv("JAMRA_FIXTURE_MEMBER")
+    for v in getEnv("JAMRA_FIXTURE_VOTED").split(','):      # (a test's: items shown as voted up)
+      if v.len > 0: st.voted.incl parseInt(v)
     if who.len > 0: session = Session(user: who, cookie: "recorded")
     let m = getEnv("JAMRA_FIXTURE_MOMENT")
     if m.len > 0: moment = (parseInt(m), -1, (if who.len > 0: who else: "wren"))

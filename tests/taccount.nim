@@ -4,6 +4,7 @@ import std/[strutils, uri]
 import jamra/account
 
 var sent: seq[string]
+var votedUp = false
 
 proc field(body, name: string): string =
   for (k, v) in decodeQuery(body):
@@ -32,6 +33,7 @@ proc site(meth, url: string; headers: seq[(string, string)]; body: string): WebR
     if path == "item?id=101":
       var page = "<html><a id='up_101' href='vote?id=101&amp;how=up&amp;auth=tok9&amp;goto=item%3Fid%3D101'>" &
                  "<div class='votearrow'></div></a>"
+      if votedUp: page.add "<a id='un_101' class='clicky' href='vote?id=101&amp;how=un&amp;auth=tok9&amp;goto=item%3Fid%3D101'>unvote</a>"
       if inside:
         page.add "<form action=\"comment\" method=\"post\"><input type=\"hidden\" name=\"parent\" value=\"101\">" &
                  "<input type=\"hidden\" name=\"goto\" value=\"item?id=101\"><input type=\"hidden\" name=\"hmac\" " &
@@ -47,7 +49,12 @@ proc site(meth, url: string; headers: seq[(string, string)]; body: string): WebR
       if field(body, "text") == "fast": return WebReply(status: 200, body: "You're posting too fast. Please slow down. Thanks.")
       doAssert field(body, "hmac") in ["h&1", "h2"], body
       return WebReply(status: 302, headers: @[("location", "item?id=101")])
-    if path.startsWith("vote?id=101&how=up&auth=tok9"): return WebReply(status: 302, headers: @[("location", "item?id=101")])
+    if path.startsWith("vote?id=101&how=up&auth=tok9"):
+      votedUp = true
+      return WebReply(status: 302, headers: @[("location", "item?id=101")])
+    if path.startsWith("vote?id=101&how=un&auth=tok9"):
+      votedUp = false
+      return WebReply(status: 302, headers: @[("location", "item?id=101")])
     if path == "edit?id=555":
       return WebReply(status: 200, body: "<form method=post action=xedit><input type=hidden name=id value=555>" &
                       "<input type=hidden name=hmac value=e1><textarea name=text>old</textarea></form>")
@@ -83,7 +90,10 @@ doAssert "text=A+comment+%26+more" in sent[^1] and "parent=101" in sent[^1] and 
 doAssert reply(s, 201, true, "A reply") == "" and "parent=201" in sent[^1]
 doAssert "too fast" in reply(s, 101, false, "fast")
 doAssert reply(s, 101, false, "  ") != ""
-doAssert upvote(s, 101) == ""
+doAssert "no longer" in unvote(s, 101)          # (nothing voted yet: nothing to take back)
+doAssert upvote(s, 101) == "" and votedUp
+doAssert unvote(s, 101) == "" and not votedUp
+doAssert "no longer" in unvote(s, 101)
 doAssert "no vote" in upvote(s, 300)
 doAssert submit(s, "A title", "https://example.com/a", "") == "" and "title=A+title" in sent[^1]
 doAssert submit(s, "", "https://example.com/a", "") != ""

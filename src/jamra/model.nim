@@ -328,3 +328,18 @@ proc parseDay*(typed: string; endOfDay = false): int64 =
     if endOfDay: result += 86399
   except CatchableError:
     result = -1
+
+proc isFileLink*(url: string): bool =
+  ## A link to a file and not to a page: a PDF, an office document, an archive, a program, media.
+  var path = url
+  for cut in ['#', '?']:
+    let c = path.find(cut)
+    if c >= 0: path.setLen c
+  let dot = path.rfind('.')
+  if "arxiv.org/pdf/" in path: return true
+  if dot < 0 or path.len - dot > 9 or path.rfind('/') > dot: return false
+  path[dot + 1 .. ^1].toLowerAscii in ["pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "rtf",
+    "epub", "mobi", "djvu", "ps", "tex", "csv", "zip", "gz", "tgz", "bz2", "xz", "7z", "rar", "tar", "dmg", "pkg",
+    "exe", "msi", "apk", "deb", "rpm", "appimage", "iso", "mp3", "m4a", "ogg", "flac", "wav", "mp4", "mkv", "mov",
+    "webm", "avi"]
+

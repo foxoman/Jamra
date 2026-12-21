@@ -170,25 +170,32 @@ proc reply*(s: Session; parent: int; isComment: bool; text: string): string {.gc
     let again = sendForm(s, "reply?id=" & $parent, "text", [("text", text)])
     if again.len == 0: result = ""
 
-proc upvote*(s: Session; id: int): string {.gcsafe.} =
-  ## Votes item `id` up, by the link its page gives this member for it.
+proc vote(s: Session; id: int; how, none: string): string {.gcsafe.} =
+  ## Follows the link the item's page gives this member to vote `how` ("up", "un") on `id`.
   if not s.signedIn: return "Not signed in."
   let p = ask("GET", "item?id=" & $id, s.cookie)
   if p.error.len > 0: return p.error
   if wantsLogin(p): return SignedOut
-  let mark = "vote?id=" & $id & "&amp;how=up"
+  let mark = "vote?id=" & $id & "&amp;how=" & how
   var a = p.body.find(mark)
   var raw = ""
   if a >= 0:
     var e = a
     while e < p.body.len and p.body[e] notin {'\'', '"', ' ', '>'}: inc e
     raw = decodeEntities(p.body[a ..< e], inAttr = true)
-  if raw.len == 0 or "auth=" notin raw:
-    return "There is no vote to give here: already voted, your own, or closed."
+  if raw.len == 0 or "auth=" notin raw: return none
   let r = ask("GET", raw, s.cookie)
   if r.error.len > 0: return r.error
   if wantsLogin(r): return SignedOut
   if r.status in 200 .. 399: "" else: "HTTP " & $r.status
+
+proc upvote*(s: Session; id: int): string {.gcsafe.} =
+  ## Votes item `id` up, by the link its page gives this member for it.
+  vote(s, id, "up", "There is no vote to give here: already voted, your own, or closed.")
+
+proc unvote*(s: Session; id: int): string {.gcsafe.} =
+  ## Takes the member's vote on item `id` back (Hacker News allows it for about an hour).
+  vote(s, id, "un", "This vote can no longer be taken back: Hacker News allows it for about an hour.")
 
 proc editComment*(s: Session; id: int; text: string): string {.gcsafe.} =
   ## Changes the member's own comment `id` (while Hacker News still lets it be changed).

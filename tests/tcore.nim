@@ -188,4 +188,10 @@ block repository:
   d.close()
 
 removeFile(dbPath)
+# links to files (opened by the system, not in a page's view)
+doAssert isFileLink("https://example.com/paper.pdf") and isFileLink("https://example.com/a/b/Report.DOCX?dl=1#p2")
+doAssert isFileLink("https://arxiv.org/pdf/2301.01234") and isFileLink("https://x.example/get/app.apk")
+doAssert not isFileLink("https://example.com/") and not isFileLink("https://example.com/post.html")
+doAssert not isFileLink("https://example.com/v1.2/notes") and not isFileLink("https://news.ycombinator.com/item?id=1")
+doAssert not isFileLink("https://example.com/a.b/c") and not isFileLink("https://example.com/index.php?f=x.pdf")
 echo "core: ok"
