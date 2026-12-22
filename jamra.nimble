@@ -1,5 +1,5 @@
 # Package
-version       = "0.8.14"
+version       = "0.8.15"
 author        = "Sultan Al Isaiee (@foxoman)"
 description   = "Jamra: a Hacker News reader made with Retro Nim UI (retroui) in its flat Harmony look"
 license       = "MIT"
@@ -8,7 +8,7 @@ bin           = @["jamra"]
 
 # Dependencies
 requires "nim >= 2.4.4"
-requires "retroui >= 0.99.42"
+requires "retroui >= 0.99.44"
 
 task test, "Run the core's tests (no window)":
   exec "nim c -r --hints:off tests/tcore.nim"

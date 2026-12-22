@@ -431,7 +431,7 @@ proc applyTheme() =
                  (if p.nightFrom < p.nightTo: h >= p.nightFrom and h < p.nightTo
                   else: h >= p.nightFrom or h < p.nightTo))
   var key = hash(dark) !& hash(p.appearance) !& hash(p.background) !& hash(p.accent) !& hash(p.textSize)
-  key = !$(key !& hash(p.lineSpacing) !& hash(p.trueBlack) !& hash(p.readFont))
+  key = !$(key !& hash(p.lineSpacing) !& hash(p.trueBlack) !& hash(p.readFont) !& hash(p.look))
   # the interface's language: the reader's choice, else the system's
   let lang = case p.language
              of 1: "en"
@@ -463,7 +463,27 @@ proc applyTheme() =
   sc.ink = withAlpha(sc.ink, 255)
   sc.accent = withAlpha(sc.accent, 255)
   crumb("colors: dark " & $dark & ", appearance " & $p.appearance & (if putBack: " (put back: something had changed them)" else: ""))
-  ui.theme = schemeOf(sc)
+  # the look: Harmony's flat one in Jamra's own colors, or another of the kit's in its own light
+  # or dark ones with Jamra's accent (and its background, when the reader chose one)
+  const Looks = [lookHarmony, lookGlass, lookGloss, lookWeb]
+  let look = Looks[clamp(p.look, 0, Looks.high)]
+  if uiLook != look: setLook(look)
+  if look == lookHarmony: ui.theme = schemeOf(sc)
+  else:
+    var t = case look
+            of lookGlass: (if dark: GlassDark else: GlassLight)
+            of lookGloss: (if dark: GlossDark else: GlossLight)
+            else: (if dark: WebDark else: WebLight)
+    let onAccent = if luminance(sc.accent) > 0.6: color(0x1D, 0x1B, 0x19) else: color(255, 255, 255)
+    t.select = sc.accent
+    t.selectText = onAccent
+    t.link = sc.accent
+    t.accent = sc.accent
+    t.accentText = onAccent
+    if p.appearance == 3 or (dark and p.trueBlack): t.window = sc.paper
+    t.window = withAlpha(t.window, 255)
+    t.text = withAlpha(t.text, 255)
+    ui.theme = t
   themeWindow = ui.theme.window
   themeText = ui.theme.text
   inc themeAt
@@ -477,11 +497,12 @@ proc htmlColors(): HtmlColors =
              codeBack: hexOf(mixColor(t.window, t.text, 0.08)),
              font: ["", "serif", "monospace"][prefs().readFont], dir: "ltr")   # (Hacker News is written in English)
 
-proc readBlock(html: string): HtmlEvent {.discardable.} =
-  ## A text of Hacker News laid out: left to right whatever the interface's side is (it is
-  ## written in English; in an Arabic interface its words would else be set from the right).
-  ## (the kit's `htmlBlock` keeps its own sides since 0.99.38)
-  htmlBlock(html)
+proc readBlock(html: string; pick = false): HtmlEvent {.discardable.} =
+  ## A reply's, a story's or an article's text. `pick`: its words are chosen as a page's are --
+  ## dragged over with the mouse, a word held with a finger, then Copy (the kit's, 0.99.43). Not
+  ## in a discussion: a block in a `feed`'s row is not given the press as of 0.99.44, so a
+  ## reply's text is chosen in its "Select text" sheet.
+  htmlBlock(html, selectable = pick)
 
 proc readPx(): int = BaseReadPx * prefs().textSize div 100
 
@@ -2407,7 +2428,7 @@ proc profilePage() =
         if p.aboutAt != themeAt:
           p.aboutAt = themeAt
           p.about = toHtml(parseHtml(u.about).blocks, htmlColors(), readPx(), prefs().lineSpacing)
-        let ev = readBlock(p.about)
+        let ev = readBlock(p.about, pick = true)
         if ev.link.len > 0: openLink(ev.link)
       row:
         if button("All stories"):
@@ -2496,6 +2517,8 @@ proc settingsPage() =
       settingToggle("Link previews", p.linkPreviews,
                     "A card for the links in a reply. Each linked site is asked for its title and picture")
       settingToggle("Dark web pages", p.darkPages, "A page opened in Jamra is shown dark while Jamra is dark")
+      settingChoice("Look", ["Harmony", "Glass", "Gloss", "Web"], p.look,
+                    "How buttons, cards and bars are drawn. Harmony is Jamra's own flat look")
       settingChoice("Open links", ["In Jamra", "In the browser"], p.openLinks,
                     (if webHere(): "" else: "This system has no web view: links open in the browser"))
       when not (defined(android) or defined(ios) or defined(wasm)):
@@ -2873,7 +2896,7 @@ proc articlePage() =
       label(art.a.title, 1.6, bold = true)
       label(art.a.site, 0.85, color = flatInk())
       separator()
-      let ev = readBlock(art.html)
+      let ev = readBlock(art.html, pick = true)
       if ev.link.len > 0: openLink(ev.link)
 
 # ---- the window -----------------------------------------------------------------------------------
@@ -3071,7 +3094,6 @@ proc takeOutside() =
 
 var
   wasPaused = false
-  themeCheckAt = 0
 
 proc heartbeat(): float =
   ## For the report: Jamra going to the background and coming back, so a freeze can be told from
@@ -3085,17 +3107,7 @@ proc heartbeat(): float =
       rowTexts.clear()
       rowHeights.clear()
     crumb(if ui.paused: "to the background" else: "back to the front")
-    if not ui.paused:
-      # back: the system's look may have been changed meanwhile. It is asked again now, and once
-      # more when the kit's own keeping of it (5 s) is over -- Jamra at rest draws no frame that
-      # would notice by itself
-      darkAt = 0
-      themeCheckAt = ui.now + 5300
-      wakeIn(5400)
-  if themeCheckAt > 0 and ui.now >= themeCheckAt:
-    themeCheckAt = 0
-    darkAt = 0
-    ui.redraw = true
+    if not ui.paused: darkAt = 0     # (back: the system's look is asked again; the kit wakes a frame for it)
 
 proc paintWindow() =
   ## The window's own color under everything, opaque: on Android a system view (a web page) lies
@@ -3176,6 +3188,10 @@ proc frame() =
     elif sh == shWide:
       row([172, -1]):
         col:
+          block:
+            # (the column's face: Gloss's side menu is drawn for its charcoal; the window's elsewhere)
+            let (sx, _) = layoutOrigin()
+            sideMenuBack(rect(sx - dp(8), layoutY() - dp(4), layoutWidth() + dp(12), remainingH() + dp(8)))
           sideMenuHeader("FEEDS")
           for d in PublicFeeds:
             if sideMenuItem(DestNames[d], DestGlyphs[d], selected = dest == d): goTo(d)

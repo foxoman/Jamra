@@ -52,6 +52,7 @@ type
     darkPages*: bool         ## web pages shown dark while Jamra is dark
     linkPreviews*: bool      ## a card for the links in a reply: each site is asked for its title and picture
     openLinks*: int          ## 0 in Jamra (a page of the system's web view), 1 in the browser
+    look*: int               ## how the controls are drawn: 0 Harmony (flat), 1 Glass, 2 Gloss, 3 Web
     pointing*: int           ## a desktop's screen: 0 as the system says, 1 fingers (drags scroll), 2 a mouse
     cacheTarget*: int        ## item records kept (100 .. 100000)
   ReaderState* = object
@@ -87,6 +88,7 @@ proc normalize*(p: var Prefs) =
   p.appearance = clamp(p.appearance, 0, 3)
   p.openLinks = clamp(p.openLinks, 0, 1)
   p.pointing = clamp(p.pointing, 0, 2)
+  p.look = clamp(p.look, 0, 3)
   p.readFont = clamp(p.readFont, 0, 2)
   p.nightFrom = clamp(p.nightFrom, 0, 23)
   p.nightTo = clamp(p.nightTo, 0, 23)
@@ -276,7 +278,7 @@ proc toJson*(s: ReaderState): JsonNode =
                        "compactRows": s.prefs.compactRows, "linkPreviews": s.prefs.linkPreviews, "darkPages": s.prefs.darkPages,
                        "readFont": s.prefs.readFont, "trueBlack": s.prefs.trueBlack, "nightFrom": s.prefs.nightFrom,
                        "nightTo": s.prefs.nightTo, "language": s.prefs.language, "notifyNews": s.prefs.notifyNews,
-                       "listWidth": s.prefs.listWidth, "openLinks": s.prefs.openLinks, "pointing": s.prefs.pointing, "cacheTarget": s.prefs.cacheTarget}
+                       "listWidth": s.prefs.listWidth, "openLinks": s.prefs.openLinks, "pointing": s.prefs.pointing, "look": s.prefs.look, "cacheTarget": s.prefs.cacheTarget}
   result["saved"] = %s.saved
   var r = newJArray()
   for id, at in s.readAt: r.add %[%id, %at]
@@ -359,6 +361,7 @@ proc stateFromJson*(text: string; s: var ReaderState; downloads = true): string 
     r.prefs.linkPreviews = p{"linkPreviews"} == nil or p["linkPreviews"].kind != JBool or p["linkPreviews"].bval
     r.prefs.openLinks = p{"openLinks"}.jint(defaultPrefs().openLinks)
     r.prefs.pointing = p{"pointing"}.jint(0)
+    r.prefs.look = p{"look"}.jint(0)
     r.prefs.readFont = p{"readFont"}.jint(0)
     r.prefs.darkPages = p{"darkPages"} == nil or p["darkPages"].kind != JBool or p["darkPages"].bval
     r.prefs.trueBlack = p{"trueBlack"} != nil and p["trueBlack"].kind == JBool and p["trueBlack"].bval
