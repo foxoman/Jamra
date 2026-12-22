@@ -57,7 +57,7 @@ type
     folded, context: bool
     more: uint32             # (bit L: at depth L a reply of the same parent comes further down)
   RowText = object
-    source, left, points, replies, preview, freshText, line: string
+    source, left, points, replies, preview, freshText, line, liftKey: string
     fresh: int
   Reader = object
     id: int
@@ -342,7 +342,10 @@ proc ageKept(id: int; time: int64): lent string =
 proc onTool(caption, tip: string; on: bool; size = 1.0): bool =
   ## A tool button that is switched on or off: on, a ring of the accent round its face (the kit's
   ## `down` draws 3.1's dithering there, which is not this look's).
-  result = toolButton(caption, tip, size = size, checked = on)   # (its glyph in the accent, pressed to a screen reader)
+  # (a glyph: a tool button, its glyph in the accent when on; words: a button -- Glass draws a
+  # tool button's face round, for a glyph)
+  if caption.len > 0 and caption[0] < '\x80': result = button(caption)
+  else: result = toolButton(caption, tip, size = size, checked = on)
   if on:
     let b = inset(ui.lastRect, max(1, dp(1)))
     roundFrame(b, float(min(b.w, b.h)) / 2, float(max(1, dp(2))), accentColor())
@@ -404,6 +407,8 @@ proc selectFrom(title, text: string) =
   selectText = text
   selectOpen = true
 
+var sideW = 0        # (the side column's width, measured again when the look or the language changes)
+
 proc luminance(c: Color): float =
   (0.2126 * c.r.float + 0.7152 * c.g.float + 0.0722 * c.b.float) / 255
 
@@ -445,6 +450,7 @@ proc applyTheme() =
     langKey = lang
     if lang == "ar": setUiLanguage("ar", Arabic) else: setUiLanguage("")
     inc version
+    sideW = 0
     ui.redraw = true
   # (the colors are Jamra's own: if anything put others in their place -- the system's light
   # ones came back as a web page opened -- they are set again)
@@ -484,6 +490,12 @@ proc applyTheme() =
     t.window = withAlpha(t.window, 255)
     t.text = withAlpha(t.text, 255)
     ui.theme = t
+  # the band under the system's status bar is the window's own color in every look (the kit's
+  # default, the title bar's darker, showed as a gray band over a white window); Gloss's side
+  # menu its charcoal, not the accent's hue
+  mobileStyle.statusBar = withAlpha(ui.theme.window, 255)
+  mobileStyle.sideMenu = if look == lookGloss: color(44, 45, 48) else: Color()
+  sideW = 0
   themeWindow = ui.theme.window
   themeText = ui.theme.text
   inc themeAt
@@ -1341,6 +1353,12 @@ proc releaseOffline(id: int) =
     true)
   say("No longer kept offline")
 
+proc liftKeyOf(it: Item): lent string =
+  ## A story's own key for its held menu, made once (kept with the row's texts).
+  discard textsOf(it)
+  if rowTexts[it.id].liftKey.len == 0: rowTexts[it.id].liftKey = "story" & $it.id
+  rowTexts[it.id].liftKey
+
 var actionSets: array[16, seq[string]]
 var rowHeights: Table[int, int32]
 
@@ -1578,8 +1596,14 @@ proc storyList(d: Dest; showTools: bool; wide = false) =
       spot("feed")
       storyRow(it, it.id == reader.id and current().kind == dkThread)
       spot("storyRow")
-      let whole = rect(x0, y0, layoutWidth(), layoutY() - y0)
-      let a = liftMenu(whole, "story", storyActions(it))
+      # (the row itself, without the room under it. Its menu has the row's own key: with one key
+      # for all, every row in view drew the menu's dimming again and the page went black)
+      let whole = rect(x0 - dp(4), y0 - dp(2), layoutWidth() + dp(8), max(dp(40), layoutY() - y0 - dp(8)))
+      # (the page dimmed plainly: where blurring is costly the kit paints its dimming solid black)
+      let solid = glassSolid
+      glassSolid = true
+      let a = liftMenu(whole, liftKeyOf(it), storyActions(it))
+      glassSolid = solid
       if a >= 0: doStoryAction(it, a)
       spot("liftMenu")
       let sw = rowSwipe(it.id, whole, st.isSaved(it.id), st.isHidden(it.id))
@@ -2376,7 +2400,7 @@ proc readerPage(compact: bool) =
     # how far the reading has come, along the window's top edge of the page
     let frac = clamp(float(max(0, r.feed.last)) / float(r.rows.len), 0.0, 1.0)
     let (px, _) = layoutOrigin()
-    fill(rect(px, barY, int(float(layoutWidth()) * frac), max(2, dp(2))), accentColor())
+    if frac > 0.02: fill(rect(px, barY, int(float(layoutWidth()) * frac), max(2, dp(2))), accentColor())
     # the next comment on the story, from wherever the reading is
     let fab = rect(px + layoutWidth() - dp(60), ui.h - dp(if onePane(): 132 else: 76), dp(46), dp(46))
     let h = control(idOf("nextTop"), fab, arButton, "Next comment")
@@ -3116,6 +3140,19 @@ proc paintWindow() =
   ## the frame ends.
   fill(rect(0, 0, ui.w, ui.h), withAlpha(ui.theme.window, 255))
 
+proc sideWidth(): int =
+  ## The side column's width, in design pixels: room for its longest name in the look's and the
+  ## language's own letters (Gloss's are bolder, Glass's rows inset: 172 cut "Saved for later").
+  if sideW == 0:
+    var widest = 0
+    let st0 = style(bold = true)
+    for d in Dest: widest = max(widest, textWidth(tr(DestNames[d]), st0))
+    for name in ["Saved for later", "Hidden stories", "History", "Search", "More"]:
+      widest = max(widest, textWidth(tr(name), st0))
+    let px = widest + dp(96)                      # (the glyph, the count at the end, the row's own insets)
+    sideW = clamp(px * 100 div max(1, dp(100)), 172, 280)
+  sideW
+
 proc frame() =
   spot("outside")
   let began = heartbeat()
@@ -3186,7 +3223,7 @@ proc frame() =
     if focusRead and current().kind == dkThread:
       underCard(detailPage(false))
     elif sh == shWide:
-      row([172, -1]):
+      row([sideWidth(), -1]):
         col:
           block:
             # (the column's face: Gloss's side menu is drawn for its charcoal; the window's elsewhere)
