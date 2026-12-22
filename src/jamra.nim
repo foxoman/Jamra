@@ -339,6 +339,41 @@ proc ageKept(id: int; time: int64): lent string =
   if id notin ages: ages[id] = ageText(time, nowUnix())
   ages[id]
 
+var barHs: array[4, int]        # (each bar's height, as it was laid out the frame before)
+var barInk: Color               # (the color of words on the bar being drawn)
+
+template onBar(slot: int; main: bool; body: untyped) =
+  ## A row of the app's own tools on the look's bar: the title bar's face under the app's bar
+  ## and a page's (`main`: Gloss's glossy bar, Glass's pane, Harmony the window), a tool bar's
+  ## under a pane's tools. Words on it take `barInk`.
+  block:
+    let by = layoutY()
+    let clip = clipRect()
+    let h = if barHs[slot] > 0: barHs[slot] else: dp(48)
+    # (as wide as its pane -- to the window's edge where the pane ends there --, up to the
+    # window's top when nothing is over it)
+    let (bx, _) = layoutOrigin()
+    let top = if by - clip.y <= dp(14): clip.y else: by - dp(4)
+    let left = if bx - clip.x <= dp(20): clip.x else: bx - dp(6)
+    let right = if clip.x + clip.w - (bx + layoutWidth()) <= dp(20): clip.x + clip.w else: bx + layoutWidth() + dp(6)
+    let band = rect(left, top, right - left, by + h + dp(4) - top)
+    if main:
+      titleBar(band, true)
+      barInk = titleColors(true).fg
+      if glossLook(): glossBarShadow(band)
+      elif modernGlass(): hline(band.x, band.y + band.h - 1, band.w, glassHair())
+    else:
+      barFace(band)
+      barInk = ui.theme.text
+      if not flatLook(): hline(band.x, band.y + band.h - 1, band.w, mixColor(ui.theme.window, ui.theme.text, 0.18))
+    body
+    let used = layoutY() - by
+    if used != barHs[slot]:
+      barHs[slot] = used
+      ui.redraw = true
+    if not flatLook(): space(dp(6))
+
+
 proc onTool(caption, tip: string; on: bool; size = 1.0): bool =
   ## A tool button that is switched on or off: on, a ring of the accent round its face (the kit's
   ## `down` draws 3.1's dithering there, which is not this look's).
@@ -781,6 +816,10 @@ proc backLater() =
   ## Back, from inside a page: done as the next frame starts.
   inc toGoBack
   ui.redraw = true
+
+proc pageBar(title: string) =
+  ## A page's bar with its way back: the kit's navigation bar, in the look now.
+  if navBar(title, back = "Back") == npBack: backLater()
 
 proc applyNavigation() =
   while toGoBack > 0:
@@ -1438,8 +1477,8 @@ proc storyRow(it: Item; chosen: bool) =
   var titleY = y0
   if chosen and it.id in rowHeights:
     # the story being read: its row on a tint of the accent
-    roundRect(rect(x0 - dp(4), y0 - dp(4), layoutWidth() + dp(8), int(rowHeights[it.id]) - dp(2)), float(dp(12)),
-              mixColor(ui.theme.window, accentColor(), (if luminance(ui.theme.window) < 0.42: 0.20 else: 0.13)))
+    cardFace(rect(x0 - dp(4), y0 - dp(4), layoutWidth() + dp(8), int(rowHeights[it.id]) - dp(2)),
+             tint = mixColor(ui.theme.window, accentColor(), (if luminance(ui.theme.window) < 0.42: 0.20 else: 0.13)))
   template counts: untyped =
     if t.points.len > 0:
       let up = if it.id in st.voted: flatInk() else: secondaryText()
@@ -1513,17 +1552,21 @@ proc nextStory(step: int) =
 
 proc listHeader(d: Dest; showTools: bool) =
   template L: untyped = lists[d]
-  row([-1, 0, 0, 0]):
-    col:
-      heading((if d == dSearch and listTitle.len > 0: listTitle else: DestNames[d]), 2)
-      if L.subtitle.len > 0: label(L.subtitle, 0.85, color = secondaryText())
-    if showTools and isPublic(d):
-      if toolButton(nfRefresh, "Refresh (R)", size = 1.2): startFeed(d, 0, poRefresh)
-    else: space(0)
-    if showTools:
-      if toolButton(nfCog, "Settings", size = 1.2): push(Entry(kind: dkSettings))
-    else: space(0)
-    if showTools: accountButton() else: space(0)
+  template tools(ink, dim: Color) =
+    row([-1, 0, 0, 0]):
+      col:
+        heading((if d == dSearch and listTitle.len > 0: listTitle else: DestNames[d]), 2, ink)
+        if L.subtitle.len > 0: label(L.subtitle, 0.85, color = dim)
+      if showTools and isPublic(d):
+        if toolButton(nfRefresh, "Refresh (R)", size = 1.2): startFeed(d, 0, poRefresh)
+      else: space(0)
+      if showTools:
+        if toolButton(nfCog, "Settings", size = 1.2): push(Entry(kind: dkSettings))
+      else: space(0)
+      if showTools: accountButton() else: space(0)
+  if showTools:
+    onBar(3, true): tools(barInk, mixColor(titleColors(true).bg, barInk, 0.7))
+  else: tools(ui.theme.text, secondaryText())
   if isPublic(d) or d == dSearch:
     # all of them, or only what is not read yet -- and all of it read at once
     row([0, -1, 0]):
@@ -2288,48 +2331,49 @@ proc replyMenu() =
 proc readerBar(compact: bool) =
   template r: untyped = reader
   let story {.cursor.} = r.thread.root     # (itself: a copy of a story is its texts and its replies' list)
-  row([0, -1, 0, 0, 0, 0, 0]):
-    if toolButton(nfArrowLeft, "Back (Esc)", size = 1.2): backLater()
-    col:
-      if r.has:
-        label(r.counts, 0.8, color = secondaryText())
-        let room = max(dp(60), available() - dp(8))
-        if r.cutRoom != room or r.cutTitle.len == 0:
-          r.cutRoom = room
-          r.cutTitle = ellipsize(r.title, room, style(bold = true))
-        label(r.cutTitle, bold = true, literal = true)
-    if onTool(nfSearch, "Find in this discussion (Ctrl+F)", r.findOpen, 1.2):
-      r.findOpen = not r.findOpen
-      if r.findOpen: focusOn = 3
-      else:
-        r.find = ""
-        r.needle = ""
-        r.htmls.clear()
-        rebuildRows()
-    let isStory = r.has and story.kind != ikComment
-    if not isStory: space(0)
-    elif dlId == r.id:
-      # (the button is there for the press and the screen reader; the mark is drawn over its face)
-      if toolButton(" ", "Downloading: tap to cancel", size = 1.2): dlStop.store(true)
-      downloadMark(inset(ui.lastRect, dp(3)))
-    elif r.id in st.downloads:
-      if toolButton(nfCheckCircle, "Kept offline: stop keeping it", size = 1.2): releaseOffline(r.id)
-    elif toolButton(nfDownload, "Download for offline reading", size = 1.2): startDownload(story)
-    if isStory:
-      let saved = st.isSaved(r.id)
-      if saved:
-        if onTool(nfBookmark, "Saved: tap to remove (S)", true, 1.2): toggleSaved(story)
-      elif onTool(nfBookmark, "Save for later (S)", false, 1.2): toggleSaved(story)
-    else: space(0)
-    if compact: space(0)
-    elif toolButton(nfRefresh, "Refresh (R)", size = 1.2): loadReader(poRefresh)
-    if compact:
-      if toolButton(nfExternalLink, "Open on Hacker News", size = 1.2): discard openUrl(hnItemLink(r.id))
-    elif not onePane():
-      if focusRead:
-        if onTool(nfCompress, "Focus reading (F)", true, 1.2): focusRead = false
-      elif onTool(nfExpand, "Focus reading (F)", false, 1.2): focusRead = true
-    else: space(0)
+  onBar(1, true):
+    row([0, -1, 0, 0, 0, 0, 0]):
+      if toolButton(nfArrowLeft, "Back (Esc)", size = 1.2): backLater()
+      col:
+        if r.has:
+          label(r.counts, 0.8, color = mixColor(titleColors(true).bg, barInk, 0.7))
+          let room = max(dp(60), available() - dp(8))
+          if r.cutRoom != room or r.cutTitle.len == 0:
+            r.cutRoom = room
+            r.cutTitle = ellipsize(r.title, room, style(bold = true))
+          label(r.cutTitle, bold = true, literal = true, color = barInk)
+      if onTool(nfSearch, "Find in this discussion (Ctrl+F)", r.findOpen, 1.2):
+        r.findOpen = not r.findOpen
+        if r.findOpen: focusOn = 3
+        else:
+          r.find = ""
+          r.needle = ""
+          r.htmls.clear()
+          rebuildRows()
+      let isStory = r.has and story.kind != ikComment
+      if not isStory: space(0)
+      elif dlId == r.id:
+        # (the button is there for the press and the screen reader; the mark is drawn over its face)
+        if toolButton(" ", "Downloading: tap to cancel", size = 1.2): dlStop.store(true)
+        downloadMark(inset(ui.lastRect, dp(3)))
+      elif r.id in st.downloads:
+        if toolButton(nfCheckCircle, "Kept offline: stop keeping it", size = 1.2): releaseOffline(r.id)
+      elif toolButton(nfDownload, "Download for offline reading", size = 1.2): startDownload(story)
+      if isStory:
+        let saved = st.isSaved(r.id)
+        if saved:
+          if onTool(nfBookmark, "Saved: tap to remove (S)", true, 1.2): toggleSaved(story)
+        elif onTool(nfBookmark, "Save for later (S)", false, 1.2): toggleSaved(story)
+      else: space(0)
+      if compact: space(0)
+      elif toolButton(nfRefresh, "Refresh (R)", size = 1.2): loadReader(poRefresh)
+      if compact:
+        if toolButton(nfExternalLink, "Open on Hacker News", size = 1.2): discard openUrl(hnItemLink(r.id))
+      elif not onePane():
+        if focusRead:
+          if onTool(nfCompress, "Focus reading (F)", true, 1.2): focusRead = false
+        elif onTool(nfExpand, "Focus reading (F)", false, 1.2): focusRead = true
+      else: space(0)
   if r.findOpen:
     row([-1, 0, 0, 0]):
       if focusOn == 3:
@@ -2428,9 +2472,7 @@ proc profilePage() =
     else: p.page = p.job.take
     p.has = true
     p.job = nil
-  row:
-    if toolButton(nfArrowLeft, "Back (Esc)", size = 1.2): backLater()
-    label(p.name, bold = true)
+  pageBar(p.name)
   scrollPage("profile"):
     if not p.has:
       skeletonRows(4, lines = 2, picture = false)
@@ -2512,9 +2554,7 @@ proc runStore(what: int) =
     d.storageUse)
 
 proc settingsPage() =
-  row:
-    if toolButton(nfArrowLeft, "Back (Esc)", size = 1.2): backLater()
-    label("Settings", bold = true)
+  pageBar("Settings")
   loadRules()
   if storage != nil and storage.ended:
     if storage.failed: storageText = "The store could not be read: " & storage.error
@@ -2573,7 +2613,8 @@ proc settingsPage() =
       if hexNote.len > 0: label(hexNote, 0.9, color = badColor())
     # the reading text: four presets to tap, each showing its own size, then the two fine controls,
     # and a few lines set as they will be read
-    sideMenuHeader("READING TEXT")
+    beginTableGroup("Reading text")
+    endTableGroup()
     const presets = [("Compact", 90, 135), ("Comfortable", 100, 150), ("Large", 118, 160), ("Extra large", 135, 170)]
     template presetCard(i: int) =
       let (name, size, spacing) = presets[i]
@@ -2754,9 +2795,7 @@ proc settingsPage() =
   else: discard
 
 proc keysPage() =
-  row:
-    if toolButton(nfArrowLeft, "Back (Esc)", size = 1.2): backLater()
-    label("Keyboard shortcuts", bold = true)
+  pageBar("Keyboard shortcuts")
   scrollPage("keys"):
     tableGroup("Anywhere"):
       for (k, what) in [("Ctrl+K", "Search"), ("J / K", "The next or the previous story"),
@@ -2797,11 +2836,11 @@ proc drawWebCard(area: Rect; t: float) =
   fill(area, withAlpha(color(0, 0, 0), int(110.0 * e * (1 - clamp(drag / max(1, tall), 0.0, 1.0)))))
   if webCard.open and interact(idOf("webabove"), rect(area.x, area.y, area.w, max(0, y - area.y)), focusable = false).clicked:
     backLater()
-  let rad = float(dp(20))
   pushClip(area)                                   # (its foot stays in the page's room: square there)
-  softShadow(card, rad, 6)
-  roundRect(card, rad, withAlpha(ui.theme.window, 255))
-  roundFrame(card, rad, 1, mixColor(ui.theme.window, ui.theme.text, 0.14))
+  let solidSheet = glassSolid
+  glassSolid = true                                # (a web page under it: no glass to see through)
+  sheetFace(card)                                  # (the kit's sheet, as the look draws it)
+  glassSolid = solidSheet
   # the bar: held and drawn down
   let barH = dp(62)
   let grab = interact(idOf("webgrip"), rect(card.x, card.y, max(dp(80), card.w - dp(150)), barH), focusable = false,
@@ -2895,13 +2934,14 @@ proc articlePage() =
     art.a = if art.job.failed: Article(error: art.job.error) else: art.job.take
     art.has = true
     art.job = nil
-  row([0, -1, 0]):
-    if toolButton(nfArrowLeft, "Back (Esc)", size = 1.2): backLater()
-    col:
-      label(ellipsize((if art.a.title.len > 0: art.a.title else: domainOf(url)), max(dp(60), available() - dp(8)),
-                      style(bold = true)), bold = true)
-      label(domainOf(url), 0.8, color = secondaryText())
-    if toolButton(nfExternalLink, "Open the page", size = 1.2): openLink(url)
+  onBar(2, true):
+    row([0, -1, 0]):
+      if toolButton(nfArrowLeft, "Back (Esc)", size = 1.2): backLater()
+      col:
+        label(ellipsize((if art.a.title.len > 0: art.a.title else: domainOf(url)), max(dp(60), available() - dp(8)),
+                        style(bold = true)), bold = true, color = barInk)
+        label(domainOf(url), 0.8, color = mixColor(titleColors(true).bg, barInk, 0.7))
+      if toolButton(nfExternalLink, "Open the page", size = 1.2): openLink(url)
   scrollPage("article", 720, -1, 40):
     if not art.has: skeletonRows(6, lines = 3, picture = false)
     elif not art.a.ok:
@@ -3206,16 +3246,17 @@ proc frame() =
         col: pane()
   of shRail, shWide:
     if sh == shWide and not focusRead:
-      row([-1, 320, 0, 0, 0]):
-        row:
-          discard icon(nfFire, accentColor(), 1.4)
-          label(AppName, 1.25, bold = true)
-          label("Hacker News reader", 0.85, color = secondaryText())
-        discard searchBox(topSearch, "Search or paste an HN link")
-        if toolButton(nfRefresh, "Refresh (R)", size = 1.2):
-          if isPublic(dest): startFeed(dest, 0, poRefresh)
-        if toolButton(nfCog, "Settings", size = 1.2): push(Entry(kind: dkSettings))
-        accountButton()
+      onBar(0, true):
+        row([-1, 320, 0, 0, 0]):
+          row:
+            discard icon(nfFire, (if flatLook(): accentColor() else: barInk), 1.4)
+            label(AppName, 1.25, bold = true, color = barInk)
+            label("Hacker News reader", 0.85, color = mixColor(titleColors(true).bg, barInk, 0.7))
+          discard searchBox(topSearch, "Search or paste an HN link")
+          if toolButton(nfRefresh, "Refresh (R)", size = 1.2):
+            if isPublic(dest): startFeed(dest, 0, poRefresh)
+          if toolButton(nfCog, "Settings", size = 1.2): push(Entry(kind: dkSettings))
+          accountButton()
       if topSearch.len > 0 and keyHit(KeyEnter):
         sText = topSearch
         topSearch = ""
