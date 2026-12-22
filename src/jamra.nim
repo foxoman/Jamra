@@ -166,7 +166,6 @@ var
   hexNote = ""
   sFrom, sTo = ""
   onlyDownloads = false        # (Saved shows the discussions kept offline)
-  swipe: tuple[id, x, y, mode, dx, frame: int]
   # the member's account
   session: Session
   signOpen, signBusy = false
@@ -191,7 +190,6 @@ var
   followed: HashSet[int]       # (the stories whose new comments are told)
   watchJob: Job[seq[Notice]]
   watchedAt = 0
-  splitPos = 0                 # (where the list ends and the discussion begins, pixels; 0: not set yet)
   art: tuple[url: string, job: Job[Article], has: bool, a: Article, html: string, at: int]
   idsJob: Job[ItemsResult]     # (Favourites, Upvoted: their items on the way)
   idsOrder: seq[int]
@@ -340,12 +338,19 @@ proc ageKept(id: int; time: int64): lent string =
   ages[id]
 
 var barHs: array[4, int]        # (each bar's height, as it was laid out the frame before)
-var barInk: Color               # (the color of words on the bar being drawn)
+var inkOn: Color               # (the color of words on the bar being drawn)
+
+proc dimOn(): Color =
+  ## A bar's smaller words: softer than its title's -- but not on Gloss's bar, whose top is too
+  ## light for them.
+  if glossLook(): inkOn else: mixColor(titleColors(true).bg, inkOn, 0.7)
 
 template onBar(slot: int; main: bool; body: untyped) =
   ## A row of the app's own tools on the look's bar: the title bar's face under the app's bar
   ## and a page's (`main`: Gloss's glossy bar, Glass's pane, Harmony the window), a tool bar's
-  ## under a pane's tools. Words on it take `barInk`.
+  ## under a pane's tools. Words on it take `inkOn`. (Not the kit's `appBar` yet: as of 0.99.45
+  ## Gloss's draws its buttons' glyphs and a search box's hint in the bar's white, on their light
+  ## faces, and one in a pane stops short of the pane's edges.)
   block:
     let by = layoutY()
     let clip = clipRect()
@@ -359,12 +364,12 @@ template onBar(slot: int; main: bool; body: untyped) =
     let band = rect(left, top, right - left, by + h + dp(4) - top)
     if main:
       titleBar(band, true)
-      barInk = titleColors(true).fg
+      inkOn = titleColors(true).fg
       if glossLook(): glossBarShadow(band)
       elif modernGlass(): hline(band.x, band.y + band.h - 1, band.w, glassHair())
     else:
       barFace(band)
-      barInk = ui.theme.text
+      inkOn = ui.theme.text
       if not flatLook(): hline(band.x, band.y + band.h - 1, band.w, mixColor(ui.theme.window, ui.theme.text, 0.18))
     body
     let used = layoutY() - by
@@ -377,8 +382,8 @@ template onBar(slot: int; main: bool; body: untyped) =
 proc onTool(caption, tip: string; on: bool; size = 1.0): bool =
   ## A tool button that is switched on or off: on, a ring of the accent round its face (the kit's
   ## `down` draws 3.1's dithering there, which is not this look's).
-  # (a glyph: a tool button, its glyph in the accent when on; words: a button -- Glass draws a
-  # tool button's face round, for a glyph)
+  # (a glyph: a tool button, its glyph in the accent when on; words: a button, which has the room
+  # round them that the ring needs)
   if caption.len > 0 and caption[0] < '\x80': result = button(caption)
   else: result = toolButton(caption, tip, size = size, checked = on)
   if on:
@@ -392,39 +397,26 @@ const InBrowser = defined(wasm)
 
 # ---- a finger or a mouse, on a desktop --------------------------------------------------------------
 #
-# A phone's or a tablet's app knows a finger from a mouse by itself. A desktop's window is given
-# both as a mouse's presses, so a finger's drag selected instead of scrolling: Jamra says which it
-# is -- the reader's choice in Settings, else, on Windows, what the system shows (it hides the
-# mouse's pointer while a finger or a pen is used).
+# A finger is known from a mouse by each press (the kit's, 0.99.45: Windows, X11, Wayland), so a
+# drag of one scrolls and the other's selects. Settings can still say which the screen is: the
+# room round the controls is then a finger's or a mouse's.
 
-when defined(windows):
-  type CursorInfo {.pure.} = object
-    cbSize, flags: uint32
-    hCursor: pointer
-    x, y: int32
-  proc GetCursorInfo(info: ptr CursorInfo): int32 {.stdcall, dynlib: "user32", importc.}
-  proc GetSystemMetrics(index: int32): int32 {.stdcall, dynlib: "user32", importc.}
-
+var pressAt: tuple[id, x, y: int]     # (where a press on a reply began)
+var picked = 0                         # (the reply whose words are chosen)
+var monoReady = false
+var touchFirst = false     # (a touch screen or not, as the kit found it)
 var pointingNow = -1      # what was last said to the kit: 0 a mouse, 1 fingers; -1 nothing yet
 
 proc followPointing() =
   ## Says to the kit whether the screen is touched or a mouse's, when that changes.
   when defined(android) or defined(ios) or defined(wasm): discard
   else:
-    var want = -1
-    case prefs().pointing
-    of 1: want = 1
-    of 2: want = 0
-    else:
-      when defined(windows):
-        const SmDigitizer = 94'i32          # (SM_DIGITIZER: 0x01 a touch screen built in, 0x02 one plugged in)
-        if (GetSystemMetrics(SmDigitizer) and 0x03) != 0:
-          var ci = CursorInfo(cbSize: uint32(sizeof(CursorInfo)))
-          if GetCursorInfo(addr ci) != 0:
-            if (ci.flags and 2) != 0: want = 1        # (CURSOR_SUPPRESSED: a finger or a pen is in use)
-            elif (ci.flags and 1) != 0: want = 0      # (CURSOR_SHOWING: the mouse)
-          if want < 0 and pointingNow < 0: want = 1   # (a touch screen, nothing used yet: fingers)
+    let want = case prefs().pointing
+               of 1: 1
+               of 2: 0
+               else: (if pointingNow < 0: -1 else: ord(touchFirst))   # (as the system was found)
     if want >= 0 and want != pointingNow:
+      if pointingNow < 0: touchFirst = ui.touch
       pointingNow = want
       setTouchScreen(want == 1)
       crumb("pointing: " & (if want == 1: "fingers" else: "a mouse"))
@@ -525,11 +517,6 @@ proc applyTheme() =
     t.window = withAlpha(t.window, 255)
     t.text = withAlpha(t.text, 255)
     ui.theme = t
-  # the band under the system's status bar is the window's own color in every look (the kit's
-  # default, the title bar's darker, showed as a gray band over a white window); Gloss's side
-  # menu its charcoal, not the accent's hue
-  mobileStyle.statusBar = withAlpha(ui.theme.window, 255)
-  mobileStyle.sideMenu = if look == lookGloss: color(44, 45, 48) else: Color()
   sideW = 0
   themeWindow = ui.theme.window
   themeText = ui.theme.text
@@ -546,9 +533,7 @@ proc htmlColors(): HtmlColors =
 
 proc readBlock(html: string; pick = false): HtmlEvent {.discardable.} =
   ## A reply's, a story's or an article's text. `pick`: its words are chosen as a page's are --
-  ## dragged over with the mouse, a word held with a finger, then Copy (the kit's, 0.99.43). Not
-  ## in a discussion: a block in a `feed`'s row is not given the press as of 0.99.44, so a
-  ## reply's text is chosen in its "Select text" sheet.
+  ## dragged over with the mouse, a word held with a finger, then Copy.
   htmlBlock(html, selectable = pick)
 
 proc readPx(): int = BaseReadPx * prefs().textSize div 100
@@ -1425,44 +1410,6 @@ proc doStoryAction(it: Item; a: int) =
   of 5: shareLink(it.title, (if it.url.len > 0: it.url else: hnItemLink(it.id)))
   else: discard
 
-proc rowSwipe(id: int; r: Rect; saved, hidden: bool): int =
-  ## A story swiped sideways, as Ember has it: to the left Save (or Unsave), to the right Hide (or
-  ## Restore) -- the action named in a band that follows the finger, a check once it is far
-  ## enough; let go there it is done (0 save, 1 hide), dragged back it is not. -1 meanwhile.
-  result = -1
-  if ui.pressed and mouseIn(r) and ui.popup == 0:
-    swipe = (id, ui.mx, ui.my, 0, 0, 0)
-  if swipe.id != id: return
-  let far = dp(84)
-  if ui.mouseDown:
-    let dx = ui.mx - swipe.x
-    let dy = ui.my - swipe.y
-    if swipe.mode == 0 and max(abs(dx), abs(dy)) > dp(10):
-      swipe.mode = if abs(dx) > 2 * abs(dy): 1 else: 2
-    if swipe.mode == 1:
-      ui.dragsActive = true             # (the list does not scroll under it)
-      swipe.dx = dx
-      let w = min(abs(dx), r.w)
-      let done = abs(dx) >= far
-      let what = if dx < 0: (if saved: "Unsave" else: "Save") else: (if hidden: "Restore" else: "Hide")
-      let c = if dx < 0: accentColor() else: mixColor(ui.theme.window, ui.theme.text, 0.55)
-      let band = if dx < 0: rect(r.x + r.w - w, r.y, w, r.h) else: rect(r.x, r.y, w, r.h)
-      pushClip(band)
-      fill(band, if done: c else: mixColor(ui.theme.window, c, 0.55))
-      let tw = textWidth(what, style(bold = true))
-      let tx = if dx < 0: r.x + r.w - tw - dp(16) else: r.x + dp(16) + (if done: dp(22) else: 0)
-      text(tx, r.y + (r.h - FontH) div 2, what, color(255, 255, 255), style(bold = true))
-      popClip()
-      ui.redraw = true
-  else:
-    if swipe.mode == 1:
-      swipe.frame = ui.frameNo          # (this release is no tap on the row)
-      if abs(swipe.dx) >= far:
-        result = if swipe.dx < 0: 0 else: 1
-        haptic(hSuccess)
-    swipe.id = 0
-    swipe.mode = 0
-
 proc storyRow(it: Item; chosen: bool) =
   ## A story in a list: where it is from, its headline, who and when, points and replies. One not
   ## read yet has a dot of the accent before its headline, in bold; a read one is plain and gray,
@@ -1565,7 +1512,7 @@ proc listHeader(d: Dest; showTools: bool) =
       else: space(0)
       if showTools: accountButton() else: space(0)
   if showTools:
-    onBar(3, true): tools(barInk, mixColor(titleColors(true).bg, barInk, 0.7))
+    onBar(3, true): tools(inkOn, dimOn())
   else: tools(ui.theme.text, secondaryText())
   if isPublic(d) or d == dSearch:
     # all of them, or only what is not read yet -- and all of it read at once
@@ -1630,29 +1577,49 @@ proc storyList(d: Dest; showTools: bool; wide = false) =
   let n = L.shown.len
   let cols = if wide and layoutWidth() >= dp(760): 2 else: 1
   let rowsN = (n + cols - 1) div cols
-  var tappedItem = -1
+  var opened, under = -1        # (the story tapped; the one the pointer was let go over)
   template cell(k: int) =
     let it {.cursor.} = L.items[L.shown[k]]
     let (x0, _) = layoutOrigin()
     let y0 = layoutY()
     withId(it.id):
       spot("feed")
-      storyRow(it, it.id == reader.id and current().kind == dkThread)
+      # swiped sideways, as Ember has it: to the left Save (or Unsave), to the right Hide (or
+      # Restore) -- the kit's: the story goes with the finger, the action named behind it
+      let tall = int(rowHeights.getOrDefault(it.id))
+      let chosen = it.id == reader.id and current().kind == dkThread
+      var moved = 0
+      if tall > 0:
+        let r = rect(x0 - dp(4), y0 - dp(2), layoutWidth() + dp(8), max(dp(40), tall - dp(8)))
+        let sw = swipeCommit(r, liftKeyOf(it), trailing = (if st.isSaved(it.id): "Unsave" else: "Save"),
+                             leading = (if st.isHidden(it.id): "Restore" else: "Hide"),
+                             trailColor = accentColor(), leadColor = mixColor(ui.theme.window, ui.theme.text, 0.62),
+                             label = it.title)
+        moved = sw.face.x - r.x
+        if sw.down: roundRect(r, float(dp(12)), withAlpha(ui.theme.text, 18))
+        if sw.clicked: opened = k
+        if sw.done == sdLeft: doStoryAction(it, 0)
+        elif sw.done == sdRight: doStoryAction(it, 1)
+        if moved != 0:
+          pushClip(r)
+          pushFrame(rect(x0 + moved, y0, layoutWidth(), 0))
+          storyRow(it, chosen)
+          discard popFrame()
+          popClip()
+          skipDown(tall)
+      if moved == 0: storyRow(it, chosen)
+      if ui.released and mouseIn(rect(x0 - dp(4), y0, layoutWidth() + dp(8), layoutY() - y0)): under = k
       spot("storyRow")
-      # (the row itself, without the room under it. Its menu has the row's own key: with one key
-      # for all, every row in view drew the menu's dimming again and the page went black)
+      # (the row itself, without the room under it)
       let whole = rect(x0 - dp(4), y0 - dp(2), layoutWidth() + dp(8), max(dp(40), layoutY() - y0 - dp(8)))
-      # (the page dimmed plainly: where blurring is costly the kit paints its dimming solid black)
+      # (dimmed plainly all round: the kit blurs the parts small enough to be cheap and only dims the
+      # others, so a patch beside the row looked different; a square outline, as the row under it is)
       let solid = glassSolid
       glassSolid = true
-      let a = liftMenu(whole, liftKeyOf(it), storyActions(it))
+      let a = liftMenu(whole, liftKeyOf(it), storyActions(it), radius = 0)
       glassSolid = solid
       if a >= 0: doStoryAction(it, a)
       spot("liftMenu")
-      let sw = rowSwipe(it.id, whole, st.isSaved(it.id), st.isHidden(it.id))
-      if sw >= 0: doStoryAction(it, sw)
-      if ui.released and mouseIn(whole): tappedItem = k
-      spot("swipe")
   if feedKeys[d][cols].len == 0: feedKeys[d][cols] = "list" & $ord(d) & $cols
   for i in feed(rowsN + extra, L.feed, key = feedKeys[d][cols], rowH = 92):
     if cols == 2 and i < rowsN:
@@ -1672,10 +1639,11 @@ proc storyList(d: Dest; showTools: bool; wide = false) =
             L.rjob = job(proc (): ItemsResult = retryItems(path, ids))
         if unreadOnly and hasMore(d) and button("Find more unread"): startFeed(d, L.page + 1, poCacheFirst)
       continue
+    if i == 0: space(dp(6))          # (room over the first row for its card's corners)
     cell(i)
-  if L.feed.tapped >= 0 and L.feed.tapped < rowsN and swipe.mode != 1 and ui.frameNo - swipe.frame > 1:
-    let k = if cols == 1: L.feed.tapped else: tappedItem
-    if k >= 0 and k < n: openFromList(d, L.items[L.shown[k]])
+  # (a tap in the room between two stories is the feed's row's: the story over it)
+  if opened < 0 and L.feed.tapped >= 0 and L.feed.tapped < rowsN: opened = under
+  if opened >= 0 and opened < n: openFromList(d, L.items[L.shown[opened]])
   spot("feed end")
   if L.feed.refresh and isPublic(d): startFeed(d, 0, poRefresh)
   if L.feed.retry:
@@ -2079,7 +2047,7 @@ proc body(id: int) =
             if key in reader.wrapOff: reader.wrapOff.excl key else: reader.wrapOff.incl key
           copyButton(d.blocks[i].code, "Copy code")
         if key notin reader.wrapOff:
-          readBlock(htmlFor(id, part, d.blocks.toOpenArray(i, i)))
+          readBlock(htmlFor(id, part, d.blocks.toOpenArray(i, i)), pick = true)
         else:
           var sel = reader.codeSel.getOrDefault(key, 0)
           let k = key
@@ -2091,7 +2059,7 @@ proc body(id: int) =
     else:
       var j = i
       while j < d.blocks.len and d.blocks[j].kind != bkCode: inc j
-      let ev = readBlock(htmlFor(id, part, d.blocks.toOpenArray(i, j - 1)))
+      let ev = readBlock(htmlFor(id, part, d.blocks.toOpenArray(i, j - 1)), pick = true)
       if ev.link.len > 0: openLink(ev.link)
       i = j
     inc part
@@ -2252,6 +2220,7 @@ proc replyRow(cr: CRow; at: int) =
     beginSurfaceCard(pad = 10, corner = 16.0, tint = face, key = "reply")
     inner()
     endSurfaceCard()
+  let menuBefore = ui.popup
   withId(cr.id):
     if d > 0:
       row([d * step, -1]):
@@ -2261,9 +2230,18 @@ proc replyRow(cr: CRow; at: int) =
     space(dp(10))
   # the lines: those that pass by to a reply further down, and this reply's own, into its bubble
   let y1 = layoutY()
-  # a reply held (a finger kept on it, a right click): its menu, where the pointer is
-  if ui.rpressed and canInput() and not it.deleted and
-     mouseIn(rect(x0 + d * dp(step), y0, layoutWidth() - d * dp(step), y1 - y0 - dp(10))):
+  # its words chosen with the mouse: dragged over, or a word clicked twice
+  let onReply = canInput() and mouseIn(rect(x0 + d * dp(step), y0, layoutWidth() - d * dp(step), y1 - y0 - dp(10)))
+  if ui.pressed and onReply: pressAt = (it.id, ui.mx, ui.my)
+  if ui.pressed and picked == it.id: picked = 0
+  if ui.released and pressAt.id == it.id:
+    if max(abs(ui.mx - pressAt.x), abs(ui.my - pressAt.y)) > dp(6) or ui.clicks > 1: picked = it.id
+    pressAt.id = 0
+  # a reply held (a finger kept on it, a right click): its menu, where the pointer is -- but the
+  # text's own (Copy, Select all) for a finger held on a word, which chooses it, and where words
+  # are chosen
+  let textMenu = ui.popup != 0 and ui.popup != menuBefore and (finger() or picked == it.id)
+  if ui.rpressed and onReply and not it.deleted and not textMenu:
     ui.rpressed = false
     menuRow = it.id
     openPopupMenu("reply", ui.mx, ui.my)
@@ -2336,12 +2314,12 @@ proc readerBar(compact: bool) =
       if toolButton(nfArrowLeft, "Back (Esc)", size = 1.2): backLater()
       col:
         if r.has:
-          label(r.counts, 0.8, color = mixColor(titleColors(true).bg, barInk, 0.7))
+          label(r.counts, 0.8, color = dimOn())
           let room = max(dp(60), available() - dp(8))
           if r.cutRoom != room or r.cutTitle.len == 0:
             r.cutRoom = room
             r.cutTitle = ellipsize(r.title, room, style(bold = true))
-          label(r.cutTitle, bold = true, literal = true, color = barInk)
+          label(r.cutTitle, bold = true, literal = true, color = inkOn)
       if onTool(nfSearch, "Find in this discussion (Ctrl+F)", r.findOpen, 1.2):
         r.findOpen = not r.findOpen
         if r.findOpen: focusOn = 3
@@ -2587,7 +2565,7 @@ proc settingsPage() =
                     (if webHere(): "" else: "This system has no web view: links open in the browser"))
       when not (defined(android) or defined(ios) or defined(wasm)):
         settingChoice("Screen", ["Automatic", "Touch", "Mouse"], p.pointing,
-                      "Touch: a finger's drag scrolls. Automatic follows what you use on Windows")
+                      "Touch: a finger's drag scrolls. Automatic tells a finger from a mouse by each press")
     if p.appearance == 3 or p.accent notin AccentNames:
       # colors of the reader's own: typed, then previewed
       form(120):
@@ -2613,8 +2591,7 @@ proc settingsPage() =
       if hexNote.len > 0: label(hexNote, 0.9, color = badColor())
     # the reading text: four presets to tap, each showing its own size, then the two fine controls,
     # and a few lines set as they will be read
-    beginTableGroup("Reading text")
-    endTableGroup()
+    tableHeader("Reading text")
     const presets = [("Compact", 90, 135), ("Comfortable", 100, 150), ("Large", 118, 160), ("Extra large", 135, 170)]
     template presetCard(i: int) =
       let (name, size, spacing) = presets[i]
@@ -2939,8 +2916,8 @@ proc articlePage() =
       if toolButton(nfArrowLeft, "Back (Esc)", size = 1.2): backLater()
       col:
         label(ellipsize((if art.a.title.len > 0: art.a.title else: domainOf(url)), max(dp(60), available() - dp(8)),
-                        style(bold = true)), bold = true, color = barInk)
-        label(domainOf(url), 0.8, color = mixColor(titleColors(true).bg, barInk, 0.7))
+                        style(bold = true)), bold = true, color = inkOn)
+        label(domainOf(url), 0.8, color = dimOn())
       if toolButton(nfExternalLink, "Open the page", size = 1.2): openLink(url)
   scrollPage("article", 720, -1, 40):
     if not art.has: skeletonRows(6, lines = 3, picture = false)
@@ -3203,6 +3180,11 @@ proc frame() =
     if took > 1.0: crumb("a frame took " & $int(took * 1000) & " ms (page " & $current().kind & ", list " & $dest & ")")
   applyNavigation()
   applyTheme()
+  if not monoReady and framesShown() >= 2:
+    # (code's font unpacked once the first page is up: at the first code sample scrolled to, that took
+    # 10 ms of its frame)
+    monoReady = true
+    discard textWidth("code", style(mono = true))
   spot("theme")
   takeOutside()
   takeDownload()
@@ -3218,6 +3200,8 @@ proc frame() =
     elif tag == "widget" and lists[dFront].items.len > 0: openItem(lists[dFront].items[0].id)
   spot("takes")
   let sh = shape()
+  # (under Android's navigation bar: the window's color -- a phone's tabs are drawn down to there)
+  mobileStyle.systemNavBar = if sh == shPhone: Color() else: withAlpha(ui.theme.window, 255)
   var tab = max(0, PhoneTabs.find(dest))
   if dest notin PhoneTabs: tab = 4
   case sh
@@ -3249,9 +3233,9 @@ proc frame() =
       onBar(0, true):
         row([-1, 320, 0, 0, 0]):
           row:
-            discard icon(nfFire, (if flatLook(): accentColor() else: barInk), 1.4)
-            label(AppName, 1.25, bold = true, color = barInk)
-            label("Hacker News reader", 0.85, color = mixColor(titleColors(true).bg, barInk, 0.7))
+            discard icon(nfFire, (if flatLook(): accentColor() else: inkOn), 1.4)
+            label(AppName, 1.25, bold = true, color = inkOn)
+            label("Hacker News reader", 0.85, color = dimOn())
           discard searchBox(topSearch, "Search or paste an HN link")
           if toolButton(nfRefresh, "Refresh (R)", size = 1.2):
             if isPublic(dest): startFeed(dest, 0, poRefresh)
