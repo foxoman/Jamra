@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
 
 env:
-  RETROUI_REF: v0.99.45        # the Retro Nim UI release Jamra is built with
+  RETROUI_REF: v0.99.46        # the Retro Nim UI release Jamra is built with
 
 permissions:
   contents: read

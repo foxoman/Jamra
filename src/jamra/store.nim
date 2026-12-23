@@ -52,7 +52,7 @@ type
     darkPages*: bool         ## web pages shown dark while Jamra is dark
     linkPreviews*: bool      ## a card for the links in a reply: each site is asked for its title and picture
     openLinks*: int          ## 0 in Jamra (a page of the system's web view), 1 in the browser
-    look*: int               ## how the controls are drawn: 0 Harmony (flat), 1 Glass, 2 Gloss, 3 Web
+    look*: int               ## how the controls are drawn: 0 Harmony (flat), 1 Glass, 2 Gloss, 3 Web, 4 Windows 11's
     pointing*: int           ## a desktop's screen: 0 as the system says, 1 fingers (drags scroll), 2 a mouse
     cacheTarget*: int        ## item records kept (100 .. 100000)
   ReaderState* = object
@@ -88,7 +88,7 @@ proc normalize*(p: var Prefs) =
   p.appearance = clamp(p.appearance, 0, 3)
   p.openLinks = clamp(p.openLinks, 0, 1)
   p.pointing = clamp(p.pointing, 0, 2)
-  p.look = clamp(p.look, 0, 3)
+  p.look = clamp(p.look, 0, 4)
   p.readFont = clamp(p.readFont, 0, 2)
   p.nightFrom = clamp(p.nightFrom, 0, 23)
   p.nightTo = clamp(p.nightTo, 0, 23)

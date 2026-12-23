@@ -57,7 +57,7 @@ type
     folded, context: bool
     more: uint32             # (bit L: at depth L a reply of the same parent comes further down)
   RowText = object
-    source, left, points, replies, preview, freshText, line, liftKey: string
+    source, left, points, replies, preview, freshText, line, key: string
     fresh: int
   Reader = object
     id: int
@@ -129,7 +129,6 @@ var
   systemArabic: bool
   themeWindow, themeText: Color
   listW = 0                    # (the story list's width beside a page, design pixels; 0: not set yet)
-  listGrab = 0
   undoWork: proc () {.closure.}
   menuRow = 0                  # (the reply its menu is open for)
   # the search form
@@ -337,48 +336,6 @@ proc ageKept(id: int; time: int64): lent string =
   if id notin ages: ages[id] = ageText(time, nowUnix())
   ages[id]
 
-var barHs: array[4, int]        # (each bar's height, as it was laid out the frame before)
-var inkOn: Color               # (the color of words on the bar being drawn)
-
-proc dimOn(): Color =
-  ## A bar's smaller words: softer than its title's -- but not on Gloss's bar, whose top is too
-  ## light for them.
-  if glossLook(): inkOn else: mixColor(titleColors(true).bg, inkOn, 0.7)
-
-template onBar(slot: int; main: bool; body: untyped) =
-  ## A row of the app's own tools on the look's bar: the title bar's face under the app's bar
-  ## and a page's (`main`: Gloss's glossy bar, Glass's pane, Harmony the window), a tool bar's
-  ## under a pane's tools. Words on it take `inkOn`. (Not the kit's `appBar` yet: as of 0.99.45
-  ## Gloss's draws its buttons' glyphs and a search box's hint in the bar's white, on their light
-  ## faces, and one in a pane stops short of the pane's edges.)
-  block:
-    let by = layoutY()
-    let clip = clipRect()
-    let h = if barHs[slot] > 0: barHs[slot] else: dp(48)
-    # (as wide as its pane -- to the window's edge where the pane ends there --, up to the
-    # window's top when nothing is over it)
-    let (bx, _) = layoutOrigin()
-    let top = if by - clip.y <= dp(14): clip.y else: by - dp(4)
-    let left = if bx - clip.x <= dp(20): clip.x else: bx - dp(6)
-    let right = if clip.x + clip.w - (bx + layoutWidth()) <= dp(20): clip.x + clip.w else: bx + layoutWidth() + dp(6)
-    let band = rect(left, top, right - left, by + h + dp(4) - top)
-    if main:
-      titleBar(band, true)
-      inkOn = titleColors(true).fg
-      if glossLook(): glossBarShadow(band)
-      elif modernGlass(): hline(band.x, band.y + band.h - 1, band.w, glassHair())
-    else:
-      barFace(band)
-      inkOn = ui.theme.text
-      if not flatLook(): hline(band.x, band.y + band.h - 1, band.w, mixColor(ui.theme.window, ui.theme.text, 0.18))
-    body
-    let used = layoutY() - by
-    if used != barHs[slot]:
-      barHs[slot] = used
-      ui.redraw = true
-    if not flatLook(): space(dp(6))
-
-
 proc onTool(caption, tip: string; on: bool; size = 1.0): bool =
   ## A tool button that is switched on or off: on, a ring of the accent round its face (the kit's
   ## `down` draws 3.1's dithering there, which is not this look's).
@@ -388,7 +345,9 @@ proc onTool(caption, tip: string; on: bool; size = 1.0): bool =
   else: result = toolButton(caption, tip, size = size, checked = on)
   if on:
     let b = inset(ui.lastRect, max(1, dp(1)))
-    roundFrame(b, float(min(b.w, b.h)) / 2, float(max(1, dp(2))), accentColor())
+    # (as round as the look's buttons are)
+    let rad = if lumenLook(): dp(4) elif webLook(): dp(8) else: min(b.w, b.h) div 2
+    roundFrame(b, float(rad), float(max(1, dp(2))), accentColor())
 
 const InBrowser = defined(wasm)
   ## Jamra as a web page: a browser lets a page ask only the sites that allow it -- the Hacker
@@ -401,9 +360,6 @@ const InBrowser = defined(wasm)
 # drag of one scrolls and the other's selects. Settings can still say which the screen is: the
 # room round the controls is then a finger's or a mouse's.
 
-var pressAt: tuple[id, x, y: int]     # (where a press on a reply began)
-var picked = 0                         # (the reply whose words are chosen)
-var monoReady = false
 var touchFirst = false     # (a touch screen or not, as the kit found it)
 var pointingNow = -1      # what was last said to the kit: 0 a mouse, 1 fingers; -1 nothing yet
 
@@ -498,21 +454,20 @@ proc applyTheme() =
   crumb("colors: dark " & $dark & ", appearance " & $p.appearance & (if putBack: " (put back: something had changed them)" else: ""))
   # the look: Harmony's flat one in Jamra's own colors, or another of the kit's in its own light
   # or dark ones with Jamra's accent (and its background, when the reader chose one)
-  const Looks = [lookHarmony, lookGlass, lookGloss, lookWeb]
+  const Looks = [lookHarmony, lookGlass, lookGloss, lookWeb, lookLumen]
   let look = Looks[clamp(p.look, 0, Looks.high)]
   if uiLook != look: setLook(look)
+  if look == lookLumen: useLumenAccent(sc.accent)      # (its shades made from it, words on it too)
   if look == lookHarmony: ui.theme = schemeOf(sc)
   else:
-    var t = case look
-            of lookGlass: (if dark: GlassDark else: GlassLight)
-            of lookGloss: (if dark: GlossDark else: GlossLight)
-            else: (if dark: WebDark else: WebLight)
-    let onAccent = if luminance(sc.accent) > 0.6: color(0x1D, 0x1B, 0x19) else: color(255, 255, 255)
-    t.select = sc.accent
-    t.selectText = onAccent
-    t.link = sc.accent
-    t.accent = sc.accent
-    t.accentText = onAccent
+    var t = if dark: lookSchemes(look).dark else: lookSchemes(look).light
+    if look != lookLumen:
+      let onAccent = if luminance(sc.accent) > 0.6: color(0x1D, 0x1B, 0x19) else: color(255, 255, 255)
+      t.select = sc.accent
+      t.selectText = onAccent
+      t.link = sc.accent
+      t.accent = sc.accent
+      t.accentText = onAccent
     if p.appearance == 3 or (dark and p.trueBlack): t.window = sc.paper
     t.window = withAlpha(t.window, 255)
     t.text = withAlpha(t.text, 255)
@@ -531,10 +486,10 @@ proc htmlColors(): HtmlColors =
              codeBack: hexOf(mixColor(t.window, t.text, 0.08)),
              font: ["", "serif", "monospace"][prefs().readFont], dir: "ltr")   # (Hacker News is written in English)
 
-proc readBlock(html: string; pick = false): HtmlEvent {.discardable.} =
+proc readBlock(html: string; pick = false; menu: openArray[string] = []): HtmlEvent {.discardable.} =
   ## A reply's, a story's or an article's text. `pick`: its words are chosen as a page's are --
-  ## dragged over with the mouse, a word held with a finger, then Copy.
-  htmlBlock(html, selectable = pick)
+  ## dragged over with the mouse, a word held with a finger --, then Copy, or one of `menu`.
+  htmlBlock(html, selectable = pick, menu = menu)
 
 proc readPx(): int = BaseReadPx * prefs().textSize div 100
 
@@ -1377,14 +1332,13 @@ proc releaseOffline(id: int) =
     true)
   say("No longer kept offline")
 
-proc liftKeyOf(it: Item): lent string =
-  ## A story's own key for its held menu, made once (kept with the row's texts).
+proc rowKeyOf(it: Item): lent string =
+  ## A story's own key for its row, made once (kept with the row's texts).
   discard textsOf(it)
-  if rowTexts[it.id].liftKey.len == 0: rowTexts[it.id].liftKey = "story" & $it.id
-  rowTexts[it.id].liftKey
+  if rowTexts[it.id].key.len == 0: rowTexts[it.id].key = "story" & $it.id
+  rowTexts[it.id].key
 
 var actionSets: array[16, seq[string]]
-var rowHeights: Table[int, int32]
 
 proc storyActions(it: Item): lent seq[string] =
   ## A story's menu: one of sixteen, each made once (a menu's words for every row of every frame
@@ -1410,72 +1364,60 @@ proc doStoryAction(it: Item; a: int) =
   of 5: shareLink(it.title, (if it.url.len > 0: it.url else: hnItemLink(it.id)))
   else: discard
 
-proc storyRow(it: Item; chosen: bool) =
+proc storyRow(it: Item) =
   ## A story in a list: where it is from, its headline, who and when, points and replies. One not
   ## read yet has a dot of the accent before its headline, in bold; a read one is plain and gray,
   ## with the comments it got since ("+3").
   let t {.cursor.} = textsOf(it)
   let (x0, _) = layoutOrigin()
-  let y0 = layoutY()
   let read = st.isRead(it.id)
   let fresh = st.newComments(it)
-  let ink = if read: secondaryText() else: ui.theme.text
+  let (ink, soft) = (hereInk(), hereMuted())        # (the row's, chosen or not)
+  let mark = if glossLook() and hereInk() != ui.theme.text: ink else: flatInk()
   let compact = prefs().compactRows
-  var titleY = y0
-  if chosen and it.id in rowHeights:
-    # the story being read: its row on a tint of the accent
-    cardFace(rect(x0 - dp(4), y0 - dp(4), layoutWidth() + dp(8), int(rowHeights[it.id]) - dp(2)),
-             tint = mixColor(ui.theme.window, accentColor(), (if luminance(ui.theme.window) < 0.42: 0.20 else: 0.13)))
+  var titleY = layoutY()
   template counts: untyped =
     if t.points.len > 0:
-      let up = if it.id in st.voted: flatInk() else: secondaryText()
+      let up = if it.id in st.voted: mark else: soft
       iconLabel(nfArrowUp, t.points, up, up)
-      iconLabel(nfComment, t.replies, secondaryText(), secondaryText())
+      iconLabel(nfComment, t.replies, soft, soft)
       if fresh > 0:
         if t.fresh != fresh:
           rowTexts[it.id].fresh = fresh
           rowTexts[it.id].freshText = "+" & $fresh
-        label(t.freshText, 0.85, bold = true, color = flatInk())
+        label(t.freshText, 0.85, bold = true, color = mark)
       else: space(0)
     else:
       space(0)
       space(0)
       space(0)
-  row([14, -1]):
-    space(0)
-    col:
-      if compact:
-        titleY = layoutY()
-        label(it.title, bold = not read, color = ink)
-        row([-1, 0, 0, 0]):
-          label(t.line, 0.85, color = secondaryText())
-          counts()
-      else:
-        row([-1, 0, 0]):
-          label(t.source, 0.85, color = secondaryText())
-          if it.id == dlId: downloadMark(place(dp(16), dp(16)), small = true)
-          elif it.id in st.downloads: discard icon(nfCloudDownload, secondaryText(), 0.85)
-          else: space(0)
-          if st.isSaved(it.id): discard icon(nfBookmark, flatInk(), 0.85) else: space(0)
-        titleY = layoutY()
-        if it.title.len > 0: label(it.title, 1.12, bold = not read, color = ink)
-        else: label("(no title)", 1.12, bold = not read, color = ink)
-        if t.preview.len > 0: label(t.preview, 0.9, color = secondaryText())
-        row([-1, 0, 0, 0]):
-          label(t.left, 0.85, color = secondaryText())
-          counts()
-      space(dp(6))
-      if chosen: space(1) else: separator()
-      space(dp(4))
+  template words: untyped =
+    if compact:
+      titleY = layoutY()
+      label(it.title, bold = not read, color = (if read: soft else: ink))
+      row([-1, 0, 0, 0]):
+        label(t.line, 0.85, color = soft)
+        counts()
+    else:
+      row([-1, 0, 0]):
+        label(t.source, 0.85, color = soft)
+        if it.id == dlId: downloadMark(place(dp(16), dp(16)), small = true)
+        elif it.id in st.downloads: discard icon(nfCloudDownload, soft, 0.85)
+        else: space(0)
+        if st.isSaved(it.id): discard icon(nfBookmark, mark, 0.85) else: space(0)
+      titleY = layoutY()
+      if it.title.len > 0: label(it.title, 1.12, bold = not read, color = (if read: soft else: ink))
+      else: label("(no title)", 1.12, bold = not read, color = (if read: soft else: ink))
+      if t.preview.len > 0: label(t.preview, 0.9, color = soft)
+      row([-1, 0, 0, 0]):
+        label(t.left, 0.85, color = soft)
+        counts()
+  row([10, -1]):
+    space(0)                                       # (the dot's room)
+    col: words()
   if not read:
     let lh = lineHeight(style(bold = true, size = (if compact: 1.0 else: 1.12)))
-    disc(float(x0 + dp(5)), float(titleY) + lh / 2, float(dp(4)), accentColor())
-  # (the row's height, for the tint under it when it is chosen: known from the frame before)
-  let tall = int32(layoutY() - y0)
-  if rowHeights.getOrDefault(it.id) != tall:
-    if rowHeights.len > 4000: rowHeights.clear()
-    rowHeights[it.id] = tall
-    if chosen: ui.redraw = true
+    disc(float(x0 + dp(4)), float(titleY) + lh / 2, float(dp(3)), accentColor())
 
 proc openFromList(d: Dest; it: Item) =
   if it.kind == ikJob and it.text.len == 0 and it.url.len > 0:
@@ -1499,11 +1441,11 @@ proc nextStory(step: int) =
 
 proc listHeader(d: Dest; showTools: bool) =
   template L: untyped = lists[d]
-  template tools(ink, dim: Color) =
+  template tools =
     row([-1, 0, 0, 0]):
       col:
-        heading((if d == dSearch and listTitle.len > 0: listTitle else: DestNames[d]), 2, ink)
-        if L.subtitle.len > 0: label(L.subtitle, 0.85, color = dim)
+        heading((if d == dSearch and listTitle.len > 0: listTitle else: DestNames[d]), 2)
+        if L.subtitle.len > 0: label(L.subtitle, 0.85, color = hereMuted())
       if showTools and isPublic(d):
         if toolButton(nfRefresh, "Refresh (R)", size = 1.2): startFeed(d, 0, poRefresh)
       else: space(0)
@@ -1512,8 +1454,9 @@ proc listHeader(d: Dest; showTools: bool) =
       else: space(0)
       if showTools: accountButton() else: space(0)
   if showTools:
-    onBar(3, true): tools(inkOn, dimOn())
-  else: tools(ui.theme.text, secondaryText())
+    appBar: tools()
+    if not flatLook(): space(dp(6))
+  else: tools()
   if isPublic(d) or d == dSearch:
     # all of them, or only what is not read yet -- and all of it read at once
     row([0, -1, 0]):
@@ -1577,49 +1520,22 @@ proc storyList(d: Dest; showTools: bool; wide = false) =
   let n = L.shown.len
   let cols = if wide and layoutWidth() >= dp(760): 2 else: 1
   let rowsN = (n + cols - 1) div cols
-  var opened, under = -1        # (the story tapped; the one the pointer was let go over)
+  var opened = -1               # (the story tapped)
   template cell(k: int) =
     let it {.cursor.} = L.items[L.shown[k]]
-    let (x0, _) = layoutOrigin()
-    let y0 = layoutY()
-    withId(it.id):
-      spot("feed")
-      # swiped sideways, as Ember has it: to the left Save (or Unsave), to the right Hide (or
-      # Restore) -- the kit's: the story goes with the finger, the action named behind it
-      let tall = int(rowHeights.getOrDefault(it.id))
-      let chosen = it.id == reader.id and current().kind == dkThread
-      var moved = 0
-      if tall > 0:
-        let r = rect(x0 - dp(4), y0 - dp(2), layoutWidth() + dp(8), max(dp(40), tall - dp(8)))
-        let sw = swipeCommit(r, liftKeyOf(it), trailing = (if st.isSaved(it.id): "Unsave" else: "Save"),
-                             leading = (if st.isHidden(it.id): "Restore" else: "Hide"),
-                             trailColor = accentColor(), leadColor = mixColor(ui.theme.window, ui.theme.text, 0.62),
-                             label = it.title)
-        moved = sw.face.x - r.x
-        if sw.down: roundRect(r, float(dp(12)), withAlpha(ui.theme.text, 18))
-        if sw.clicked: opened = k
-        if sw.done == sdLeft: doStoryAction(it, 0)
-        elif sw.done == sdRight: doStoryAction(it, 1)
-        if moved != 0:
-          pushClip(r)
-          pushFrame(rect(x0 + moved, y0, layoutWidth(), 0))
-          storyRow(it, chosen)
-          discard popFrame()
-          popClip()
-          skipDown(tall)
-      if moved == 0: storyRow(it, chosen)
-      if ui.released and mouseIn(rect(x0 - dp(4), y0, layoutWidth() + dp(8), layoutY() - y0)): under = k
-      spot("storyRow")
-      # (the row itself, without the room under it)
-      let whole = rect(x0 - dp(4), y0 - dp(2), layoutWidth() + dp(8), max(dp(40), layoutY() - y0 - dp(8)))
-      # (dimmed plainly all round: the kit blurs the parts small enough to be cheap and only dims the
-      # others, so a patch beside the row looked different; a square outline, as the row under it is)
-      let solid = glassSolid
-      glassSolid = true
-      let a = liftMenu(whole, liftKeyOf(it), storyActions(it), radius = 0)
-      glassSolid = solid
-      if a >= 0: doStoryAction(it, a)
-      spot("liftMenu")
+    # swiped sideways, as Ember has it: to the left Save (or Unsave), to the right Hide (or
+    # Restore); held, its menu
+    let hit = feedRow(rowKeyOf(it), selected = it.id == reader.id and current().kind == dkThread,
+                      trailing = (if st.isSaved(it.id): "Unsave" else: "Save"),
+                      leading = (if st.isHidden(it.id): "Restore" else: "Hide"),
+                      menu = storyActions(it), label = it.title,
+                      trailColor = accentColor(), leadColor = mixColor(ui.theme.window, ui.theme.text, 0.62)):
+      storyRow(it)
+    if hit.clicked: opened = k
+    if hit.done == sdLeft: doStoryAction(it, 0)
+    elif hit.done == sdRight: doStoryAction(it, 1)
+    elif hit.action >= 0: doStoryAction(it, hit.action)
+    spot("storyRow")
   if feedKeys[d][cols].len == 0: feedKeys[d][cols] = "list" & $ord(d) & $cols
   for i in feed(rowsN + extra, L.feed, key = feedKeys[d][cols], rowH = 92):
     if cols == 2 and i < rowsN:
@@ -1639,10 +1555,7 @@ proc storyList(d: Dest; showTools: bool; wide = false) =
             L.rjob = job(proc (): ItemsResult = retryItems(path, ids))
         if unreadOnly and hasMore(d) and button("Find more unread"): startFeed(d, L.page + 1, poCacheFirst)
       continue
-    if i == 0: space(dp(6))          # (room over the first row for its card's corners)
     cell(i)
-  # (a tap in the room between two stories is the feed's row's: the story over it)
-  if opened < 0 and L.feed.tapped >= 0 and L.feed.tapped < rowsN: opened = under
   if opened >= 0 and opened < n: openFromList(d, L.items[L.shown[opened]])
   spot("feed end")
   if L.feed.refresh and isPublic(d): startFeed(d, 0, poRefresh)
@@ -2024,6 +1937,24 @@ proc linkCard(url: string) =
 
 var codeLines: Table[int, seq[string]]
 
+const WordsMenu = ["Search Hacker News", "Reply with quote"]
+
+proc onWords(ev: HtmlEvent; id: int) =
+  ## What was picked for the words chosen in the text of `id`: a search for them, or a reply that
+  ## starts with them as Hacker News's readers quote, "> " before each line.
+  if ev.picked == 0: submitSearch(ev.selection.splitWhitespace.join(" "))
+  elif ev.picked == 1:
+    let it = if id in reader.thread.items: reader.thread.items[id] else: reader.thread.root
+    let isComment = it.kind == ikComment
+    startReply(id, isComment, if isComment: "To " & it.by else: it.title)
+    if replyOpen:
+      var quote = ""
+      for line in ev.selection.strip.splitLines:
+        if line.strip.len > 0: quote.add "> " & line.strip & "\n"
+      replyText = (if replyText.strip.len > 0: replyText.strip & "\n\n" else: "") & quote & "\n"
+
+template wordsMenu: untyped = WordsMenu.toOpenArray(0, if InBrowser: 0 else: 1)
+
 proc body(id: int) =
   ## A text of Hacker News laid out: its paragraphs by the kit's HTML view, each code sample in
   ## a card with its lines counted, Wrap and Copy.
@@ -2047,7 +1978,7 @@ proc body(id: int) =
             if key in reader.wrapOff: reader.wrapOff.excl key else: reader.wrapOff.incl key
           copyButton(d.blocks[i].code, "Copy code")
         if key notin reader.wrapOff:
-          readBlock(htmlFor(id, part, d.blocks.toOpenArray(i, i)), pick = true)
+          onWords(readBlock(htmlFor(id, part, d.blocks.toOpenArray(i, i)), pick = true, menu = wordsMenu), id)
         else:
           var sel = reader.codeSel.getOrDefault(key, 0)
           let k = key
@@ -2059,8 +1990,9 @@ proc body(id: int) =
     else:
       var j = i
       while j < d.blocks.len and d.blocks[j].kind != bkCode: inc j
-      let ev = readBlock(htmlFor(id, part, d.blocks.toOpenArray(i, j - 1)), pick = true)
+      let ev = readBlock(htmlFor(id, part, d.blocks.toOpenArray(i, j - 1)), pick = true, menu = wordsMenu)
       if ev.link.len > 0: openLink(ev.link)
+      onWords(ev, id)
       i = j
     inc part
   if d.truncated: label("This text was too long and is cut here.", 0.85, color = secondaryText())
@@ -2220,7 +2152,10 @@ proc replyRow(cr: CRow; at: int) =
     beginSurfaceCard(pad = 10, corner = 16.0, tint = face, key = "reply")
     inner()
     endSurfaceCard()
-  let menuBefore = ui.popup
+  # (a mouse's right click with no words chosen is the reply's, not its text's: the text's menu
+  # would have nothing to copy)
+  let click = ui.rpressed and not finger() and htmlSelection().len == 0
+  if click: ui.rpressed = false
   withId(cr.id):
     if d > 0:
       row([d * step, -1]):
@@ -2230,19 +2165,10 @@ proc replyRow(cr: CRow; at: int) =
     space(dp(10))
   # the lines: those that pass by to a reply further down, and this reply's own, into its bubble
   let y1 = layoutY()
-  # its words chosen with the mouse: dragged over, or a word clicked twice
-  let onReply = canInput() and mouseIn(rect(x0 + d * dp(step), y0, layoutWidth() - d * dp(step), y1 - y0 - dp(10)))
-  if ui.pressed and onReply: pressAt = (it.id, ui.mx, ui.my)
-  if ui.pressed and picked == it.id: picked = 0
-  if ui.released and pressAt.id == it.id:
-    if max(abs(ui.mx - pressAt.x), abs(ui.my - pressAt.y)) > dp(6) or ui.clicks > 1: picked = it.id
-    pressAt.id = 0
-  # a reply held (a finger kept on it, a right click): its menu, where the pointer is -- but the
-  # text's own (Copy, Select all) for a finger held on a word, which chooses it, and where words
-  # are chosen
-  let textMenu = ui.popup != 0 and ui.popup != menuBefore and (finger() or picked == it.id)
-  if ui.rpressed and onReply and not it.deleted and not textMenu:
-    ui.rpressed = false
+  if click: ui.rpressed = true
+  # a reply held (a finger kept on it, a right click): its menu, where the pointer is -- unless its
+  # text took the hold, for a word
+  if not it.deleted and takeHold(rect(x0 + d * dp(step), y0, layoutWidth() - d * dp(step), y1 - y0 - dp(10))):
     menuRow = it.id
     openPopupMenu("reply", ui.mx, ui.my)
   let ink = mixColor(ui.theme.window, ui.theme.text, 0.2)
@@ -2309,17 +2235,17 @@ proc replyMenu() =
 proc readerBar(compact: bool) =
   template r: untyped = reader
   let story {.cursor.} = r.thread.root     # (itself: a copy of a story is its texts and its replies' list)
-  onBar(1, true):
+  appBar:
     row([0, -1, 0, 0, 0, 0, 0]):
       if toolButton(nfArrowLeft, "Back (Esc)", size = 1.2): backLater()
       col:
         if r.has:
-          label(r.counts, 0.8, color = dimOn())
+          label(r.counts, 0.8, color = hereMuted())
           let room = max(dp(60), available() - dp(8))
           if r.cutRoom != room or r.cutTitle.len == 0:
             r.cutRoom = room
             r.cutTitle = ellipsize(r.title, room, style(bold = true))
-          label(r.cutTitle, bold = true, literal = true, color = inkOn)
+          label(r.cutTitle, bold = true, literal = true)
       if onTool(nfSearch, "Find in this discussion (Ctrl+F)", r.findOpen, 1.2):
         r.findOpen = not r.findOpen
         if r.findOpen: focusOn = 3
@@ -2559,7 +2485,7 @@ proc settingsPage() =
       settingToggle("Link previews", p.linkPreviews,
                     "A card for the links in a reply. Each linked site is asked for its title and picture")
       settingToggle("Dark web pages", p.darkPages, "A page opened in Jamra is shown dark while Jamra is dark")
-      settingChoice("Look", ["Harmony", "Glass", "Gloss", "Web"], p.look,
+      settingChoice("Look", ["Harmony", "Glass", "Gloss", "Web", "Windows 11"], p.look,
                     "How buttons, cards and bars are drawn. Harmony is Jamra's own flat look")
       settingChoice("Open links", ["In Jamra", "In the browser"], p.openLinks,
                     (if webHere(): "" else: "This system has no web view: links open in the browser"))
@@ -2911,13 +2837,13 @@ proc articlePage() =
     art.a = if art.job.failed: Article(error: art.job.error) else: art.job.take
     art.has = true
     art.job = nil
-  onBar(2, true):
+  appBar:
     row([0, -1, 0]):
       if toolButton(nfArrowLeft, "Back (Esc)", size = 1.2): backLater()
       col:
         label(ellipsize((if art.a.title.len > 0: art.a.title else: domainOf(url)), max(dp(60), available() - dp(8)),
-                        style(bold = true)), bold = true, color = inkOn)
-        label(domainOf(url), 0.8, color = dimOn())
+                        style(bold = true)), bold = true)
+        label(domainOf(url), 0.8, color = hereMuted())
       if toolButton(nfExternalLink, "Open the page", size = 1.2): openLink(url)
   scrollPage("article", 720, -1, 40):
     if not art.has: skeletonRows(6, lines = 3, picture = false)
@@ -3057,31 +2983,13 @@ proc saveNow(wait: bool) =
       true)
 
 proc panes(tools: bool) =
-  ## The list and the page beside it. What parts them is the window's own color with a small
-  ## grip in its middle: dragged, it shares the room (the grip lights up under the pointer).
+  ## The list and the page beside it, the kit's split between them: the window's own color with a
+  ## small grip in its middle (`slQuiet`), dragged or moved with the arrow keys.
   if listW == 0: listW = min(st.prefs.listWidth, (if shape() == shRail: 300 else: 350))
-  let room = layoutWidth() * 100 div max(1, dp(100))
-  listW = clamp(listW, 240, max(260, room - 400))
-  row([listW, 18, -1]):
-    col: listPage(tools)
-    col:
-      let r = place(dp(18), max(dp(40), remainingH()))
-      let h = interact(idOf("splitter"), r, focusable = false, drags = true)
-      accessNode(arSlider, "The list's width", $listW)
-      if h.dragging:
-        let moved = (h.x - h.startX) * 100 div max(1, dp(100))
-        listW = clamp(listGrab + (if ui.rtl: -moved else: moved), 240, max(260, room - 400))
-        ui.redraw = true
-      else: listGrab = listW
-      if h.hover or h.dragging: ui.cursor = curSizeWE
-      # the grip: a short rounded bar, three dots in it when it is held
-      let live = h.hover or h.dragging
-      let (cx, cy) = (r.x + r.w div 2, r.y + r.h div 2)
-      let gw = dp(if live: 6 else: 4)
-      let gh = dp(if h.dragging: 56 else: 40)
-      roundRect(rect(cx - gw div 2, cy - gh div 2, gw, gh), float(gw) / 2,
-                (if live: accentColor() else: mixColor(ui.theme.window, ui.theme.text, 0.20)))
-    col: underCard(detailPage(false))
+  split(listW, -1, 240, 400):
+    listPage(tools)
+  do:
+    underCard(detailPage(false))
   if not ui.mouseDown and abs(listW - st.prefs.listWidth) > 2 and not draftOn:
     st.prefs.listWidth = listW
     touchState()
@@ -3146,7 +3054,6 @@ proc heartbeat(): float =
       # put away: what was only kept to draw sooner is given back (made again when it is back)
       ages.clear()
       rowTexts.clear()
-      rowHeights.clear()
     crumb(if ui.paused: "to the background" else: "back to the front")
     if not ui.paused: darkAt = 0     # (back: the system's look is asked again; the kit wakes a frame for it)
 
@@ -3180,11 +3087,7 @@ proc frame() =
     if took > 1.0: crumb("a frame took " & $int(took * 1000) & " ms (page " & $current().kind & ", list " & $dest & ")")
   applyNavigation()
   applyTheme()
-  if not monoReady and framesShown() >= 2:
-    # (code's font unpacked once the first page is up: at the first code sample scrolled to, that took
-    # 10 ms of its frame)
-    monoReady = true
-    discard textWidth("code", style(mono = true))
+  warmFont(style(mono = true))        # (code's font read ahead, not in the frame that scrolls to it)
   spot("theme")
   takeOutside()
   takeDownload()
@@ -3230,12 +3133,12 @@ proc frame() =
         col: pane()
   of shRail, shWide:
     if sh == shWide and not focusRead:
-      onBar(0, true):
+      appBar:
         row([-1, 320, 0, 0, 0]):
           row:
-            discard icon(nfFire, (if flatLook(): accentColor() else: inkOn), 1.4)
-            label(AppName, 1.25, bold = true, color = inkOn)
-            label("Hacker News reader", 0.85, color = dimOn())
+            discard icon(nfFire, (if flatLook(): accentColor() else: hereInk()), 1.4)
+            label(AppName, 1.25, bold = true)
+            label("Hacker News reader", 0.85, color = hereMuted())
           discard searchBox(topSearch, "Search or paste an HN link")
           if toolButton(nfRefresh, "Refresh (R)", size = 1.2):
             if isPublic(dest): startFeed(dest, 0, poRefresh)
@@ -3353,6 +3256,7 @@ proc start() =
 
 onBackgroundCheck(backgroundCheck)        # (a process started for a check runs only this far)
 setLook(lookHarmony)
+setSplitLook(slQuiet)
 systemColors = false                       # (light, dark and the accent are Jamra's settings, not the kit's)
 autoFocus = false
 start()
