@@ -457,6 +457,9 @@ proc applyTheme() =
   const Looks = [lookHarmony, lookGlass, lookGloss, lookWeb, lookLumen]
   let look = Looks[clamp(p.look, 0, Looks.high)]
   if uiLook != look: setLook(look)
+  when defined(android) or defined(ios):
+    # (a finger's sizes in every look: the kit gives a tablet a desktop's in Web and Windows 11)
+    setControlSizes(if phoneLook(): csAuto else: csTouch)
   if look == lookLumen: useLumenAccent(sc.accent)      # (its shades made from it, words on it too)
   if look == lookHarmony: ui.theme = schemeOf(sc)
   else:
@@ -752,6 +755,13 @@ proc goBack(): bool =
   ui.redraw = true
   true
 
+proc belowBar() =
+  ## The room between a bar (or a list's header) and what scrolls under it. The kit's scrolling
+  ## views reach their page's margin higher than their place: in the looks whose edges fade
+  ## (Harmony, Glass, Gloss) they stop at it, in the others (Web, Windows 11) what scrolled went
+  ## over the bar's words, with a hard line across them.
+  if not fadingEdges(): skipDown(Pad - 1)
+
 proc backLater() =
   ## Back, from inside a page: done as the next frame starts.
   inc toGoBack
@@ -760,6 +770,7 @@ proc backLater() =
 proc pageBar(title: string) =
   ## A page's bar with its way back: the kit's navigation bar, in the look now.
   if navBar(title, back = "Back") == npBack: backLater()
+  belowBar()
 
 proc applyNavigation() =
   while toGoBack > 0:
@@ -1490,7 +1501,7 @@ proc listHeader(d: Dest; showTools: bool) =
       focusFirstText()
     if searchBox(findBox, "Find in " & DestNames[d]): inc version
   busyBar(L.feed.refreshing, name = "Refreshing")
-  space(dp(6))
+  if fadingEdges(): space(dp(6)) else: belowBar()
 
 var feedKeys: array[Dest, array[3, string]]
 
@@ -1639,6 +1650,7 @@ proc searchPage(showTools: bool; wide = false) =
 # ---- More -----------------------------------------------------------------------------------------
 
 proc morePage() =
+  belowBar()
   scrollPage("more"):
     heading("More", 2)
     tableGroup("Feeds"):
@@ -2309,7 +2321,8 @@ proc readerPage(compact: bool) =
   takeReader()
   if r.has and r.rowsAt != version: rebuildRows()
   readerBar(compact)
-  let barY = layoutY()
+  let barY = layoutY()              # (where what scrolls comes into view: the reading line's place)
+  belowBar()
   template rows: untyped =
     let n = r.rows.len
     let count = if r.has: n + 2 else: 0
@@ -2845,6 +2858,7 @@ proc articlePage() =
                         style(bold = true)), bold = true)
         label(domainOf(url), 0.8, color = hereMuted())
       if toolButton(nfExternalLink, "Open the page", size = 1.2): openLink(url)
+  belowBar()
   scrollPage("article", 720, -1, 40):
     if not art.has: skeletonRows(6, lines = 3, picture = false)
     elif not art.a.ok:
