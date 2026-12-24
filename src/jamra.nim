@@ -53,9 +53,10 @@ type
     unread: int
     subtitle, unreadLabel: string
   CRow = object
-    id, depth, hiddenReplies: int
+    id, depth, replies: int  # (how many answer it: all those under it while it is folded)
     folded, context: bool
-    more: uint32             # (bit L: at depth L a reply of the same parent comes further down)
+    key: string              # (its id, for its row: made once)
+    lines: uint32            # (the levels whose line goes on below it: `threadLines`)
   RowText = object
     source, left, points, replies, preview, freshText, line, key: string
     fresh: int
@@ -337,17 +338,8 @@ proc ageKept(id: int; time: int64): lent string =
   ages[id]
 
 proc onTool(caption, tip: string; on: bool; size = 1.0): bool =
-  ## A tool button that is switched on or off: on, a ring of the accent round its face (the kit's
-  ## `down` draws 3.1's dithering there, which is not this look's).
-  # (a glyph: a tool button, its glyph in the accent when on; words: a button, which has the room
-  # round them that the ring needs)
-  if caption.len > 0 and caption[0] < '\x80': result = button(caption)
-  else: result = toolButton(caption, tip, size = size, checked = on)
-  if on:
-    let b = inset(ui.lastRect, max(1, dp(1)))
-    # (as round as the look's buttons are)
-    let rad = if lumenLook(): dp(4) elif webLook(): dp(8) else: min(b.w, b.h) div 2
-    roundFrame(b, float(rad), float(max(1, dp(2))), accentColor())
+  ## A tool button that is switched on or off, its face when on the look's own.
+  toolButton(caption, tip, size = size, checked = on)
 
 const InBrowser = defined(wasm)
   ## Jamra as a web page: a browser lets a page ask only the sites that allow it -- the Hacker
@@ -457,9 +449,6 @@ proc applyTheme() =
   const Looks = [lookHarmony, lookGlass, lookGloss, lookWeb, lookLumen]
   let look = Looks[clamp(p.look, 0, Looks.high)]
   if uiLook != look: setLook(look)
-  when defined(android) or defined(ios):
-    # (a finger's sizes in every look: the kit gives a tablet a desktop's in Web and Windows 11)
-    setControlSizes(if phoneLook(): csAuto else: csTouch)
   if look == lookLumen: useLumenAccent(sc.accent)      # (its shades made from it, words on it too)
   if look == lookHarmony: ui.theme = schemeOf(sc)
   else:
@@ -755,13 +744,6 @@ proc goBack(): bool =
   ui.redraw = true
   true
 
-proc belowBar() =
-  ## The room between a bar (or a list's header) and what scrolls under it. The kit's scrolling
-  ## views reach their page's margin higher than their place: in the looks whose edges fade
-  ## (Harmony, Glass, Gloss) they stop at it, in the others (Web, Windows 11) what scrolled went
-  ## over the bar's words, with a hard line across them.
-  if not fadingEdges(): skipDown(Pad - 1)
-
 proc backLater() =
   ## Back, from inside a page: done as the next frame starts.
   inc toGoBack
@@ -770,7 +752,6 @@ proc backLater() =
 proc pageBar(title: string) =
   ## A page's bar with its way back: the kit's navigation bar, in the look now.
   if navBar(title, back = "Back") == npBack: backLater()
-  belowBar()
 
 proc applyNavigation() =
   while toGoBack > 0:
@@ -1377,16 +1358,14 @@ proc doStoryAction(it: Item; a: int) =
 
 proc storyRow(it: Item) =
   ## A story in a list: where it is from, its headline, who and when, points and replies. One not
-  ## read yet has a dot of the accent before its headline, in bold; a read one is plain and gray,
+  ## read yet has the row's dot, its headline in bold; a read one is plain and gray,
   ## with the comments it got since ("+3").
   let t {.cursor.} = textsOf(it)
-  let (x0, _) = layoutOrigin()
   let read = st.isRead(it.id)
   let fresh = st.newComments(it)
   let (ink, soft) = (hereInk(), hereMuted())        # (the row's, chosen or not)
   let mark = if glossLook() and hereInk() != ui.theme.text: ink else: flatInk()
   let compact = prefs().compactRows
-  var titleY = layoutY()
   template counts: untyped =
     if t.points.len > 0:
       let up = if it.id in st.voted: mark else: soft
@@ -1404,7 +1383,6 @@ proc storyRow(it: Item) =
       space(0)
   template words: untyped =
     if compact:
-      titleY = layoutY()
       label(it.title, bold = not read, color = (if read: soft else: ink))
       row([-1, 0, 0, 0]):
         label(t.line, 0.85, color = soft)
@@ -1416,19 +1394,13 @@ proc storyRow(it: Item) =
         elif it.id in st.downloads: discard icon(nfCloudDownload, soft, 0.85)
         else: space(0)
         if st.isSaved(it.id): discard icon(nfBookmark, mark, 0.85) else: space(0)
-      titleY = layoutY()
       if it.title.len > 0: label(it.title, 1.12, bold = not read, color = (if read: soft else: ink))
       else: label("(no title)", 1.12, bold = not read, color = (if read: soft else: ink))
       if t.preview.len > 0: label(t.preview, 0.9, color = soft)
       row([-1, 0, 0, 0]):
         label(t.left, 0.85, color = soft)
         counts()
-  row([10, -1]):
-    space(0)                                       # (the dot's room)
-    col: words()
-  if not read:
-    let lh = lineHeight(style(bold = true, size = (if compact: 1.0 else: 1.12)))
-    disc(float(x0 + dp(4)), float(titleY) + lh / 2, float(dp(3)), accentColor())
+  words()
 
 proc openFromList(d: Dest; it: Item) =
   if it.kind == ikJob and it.text.len == 0 and it.url.len > 0:
@@ -1501,7 +1473,7 @@ proc listHeader(d: Dest; showTools: bool) =
       focusFirstText()
     if searchBox(findBox, "Find in " & DestNames[d]): inc version
   busyBar(L.feed.refreshing, name = "Refreshing")
-  if fadingEdges(): space(dp(6)) else: belowBar()
+  space(dp(6))
 
 var feedKeys: array[Dest, array[3, string]]
 
@@ -1539,7 +1511,7 @@ proc storyList(d: Dest; showTools: bool; wide = false) =
     let hit = feedRow(rowKeyOf(it), selected = it.id == reader.id and current().kind == dkThread,
                       trailing = (if st.isSaved(it.id): "Unsave" else: "Save"),
                       leading = (if st.isHidden(it.id): "Restore" else: "Hide"),
-                      menu = storyActions(it), label = it.title,
+                      menu = storyActions(it), label = it.title, unread = not st.isRead(it.id),
                       trailColor = accentColor(), leadColor = mixColor(ui.theme.window, ui.theme.text, 0.62)):
       storyRow(it)
     if hit.clicked: opened = k
@@ -1614,18 +1586,18 @@ proc searchPage(showTools: bool; wide = false) =
     focusFirstText()
   discard searchBox(sText, "Search or paste an HN link")
   row:
-    combo(["Stories", "Comments", "Ask HN", "Show HN", "Polls"], sKind, w = 130)
-    combo(["By relevance", "By date"], sSort, w = 130)
-    combo(SinceNames, sSince, w = 140)
+    combo(["Stories", "Comments", "Ask HN", "Show HN", "Polls"], sKind, w = dp(130))
+    combo(["By relevance", "By date"], sSort, w = dp(130))
+    combo(SinceNames, sSince, w = dp(140))
   discard unfoldButton("More &filters", sMore)
   if sMore:
     form(110):
       field("&Author:"): edit(sAuthor, hint = "A name, or @name")
       field("&Discussion:"): edit(sStory, hint = "An item's number or link")
-      field("&Points from:"): edit(sPoints, w = 90)
-      field("&Comments from:"): edit(sComments, w = 90)
-      field("Dates &from:"): edit(sFrom, w = 130, hint = "2026-01-31")
-      field("Dates &to:"): edit(sTo, w = 130, hint = "2026-12-31")
+      field("&Points from:"): edit(sPoints, w = dp(90))
+      field("&Comments from:"): edit(sComments, w = dp(90))
+      field("Dates &from:"): edit(sFrom, w = dp(130), hint = "2026-01-31")
+      field("Dates &to:"): edit(sTo, w = dp(130), hint = "2026-12-31")
   if sError.len > 0: noticeCard(nfBan, "Not searched", sError, bkWarning)
   row:
     if button("&Search", isDefault = true, accent = true): submitSearch(sText)
@@ -1650,7 +1622,6 @@ proc searchPage(showTools: bool; wide = false) =
 # ---- More -----------------------------------------------------------------------------------------
 
 proc morePage() =
-  belowBar()
   scrollPage("more"):
     heading("More", 2)
     tableGroup("Feeds"):
@@ -1749,26 +1720,21 @@ proc rebuildRows() =
     if filtering and id notin keep: continue
     let kids = r.thread.sortedKids(it.kids, r.order)
     if (it.deleted or it.dead) and kids.len == 0: continue
-    var cr = CRow(id: id, depth: depth)
+    var cr = CRow(id: id, depth: depth, replies: (if filtering: 0 else: kids.len), key: $id)
     if filtering:
       cr.context = id notin hit
       if not cr.context: r.matches.add r.rows.len
     elif id in st.folded:
       cr.folded = true
-      cr.hiddenReplies = loadedUnder(id)
+      cr.replies = loadedUnder(id)
     r.rows.add cr
     if not cr.folded:
       for i in countdown(kids.high, 0): stack.add (kids[i], depth + 1)
   # which of a row's levels go on below it: the lines that tie replies to what they answer
-  var below: array[32, bool]
-  for i in countdown(r.rows.high, 0):
-    let d = min(r.rows[i].depth, 31)
-    var bits = 0'u32
-    for L in 1 .. d:
-      if below[L]: bits = bits or (1'u32 shl L)
-    r.rows[i].more = bits
-    below[d] = true
-    for L in d + 1 .. 31: below[L] = false
+  var depths = newSeqOfCap[int](r.rows.len)
+  for cr in r.rows: depths.add cr.depth
+  let lines = threadLines(depths)
+  for i in 0 .. r.rows.high: r.rows[i].lines = lines[i]
   r.matchSel = clamp(r.matchSel, 0, max(0, r.matches.len - 1))
   # the words round the rows
   let n = r.thread.root.descendants
@@ -2100,7 +2066,7 @@ proc storyHead() =
           r.onlyBy = ""
           inc version
       elif r.needle.len == 0 and not r.newOnly:
-        if combo(["Ranked", "Newest", "Oldest"], r.order, w = 110): rebuildRows()
+        if combo(["Ranked", "Newest", "Oldest"], r.order, w = dp(110)): rebuildRows()
       if r.newCount > 0 or r.newOnly:
         if onTool(plural(r.newCount, "new reply", "new replies"), "Only the replies new since your last visit",
                   r.newOnly):
@@ -2118,15 +2084,10 @@ proc storyHead() =
 
 proc replyRow(cr: CRow; at: int) =
   ## A reply as a bubble: a comment on the story in the card's color, an answer to someone in a
-  ## tint of the accent (the story's author's a stronger one), each tied by a line to what it
-  ## answers -- down the side of the replies between, round the corner into its bubble.
+  ## tint of the accent (the story's author's a stronger one), each tied by the kit's line to what
+  ## it answers, with a mark on the line that folds its answers.
   template r: untyped = reader
   let it {.cursor.} = r.thread.items[cr.id]
-  const step = 20                                  # (design pixels a level is set in by)
-  let deep = if isCompact(): 4 else: 9
-  let d = min(cr.depth, deep)
-  let (x0, _) = layoutOrigin()
-  let y0 = layoutY()
   let own = it.by.len > 0 and it.by == r.thread.root.by
   let face = if cr.context: mixColor(ui.theme.window, ui.theme.text, 0.035)
              elif r.mark.len > 0 and it.by == r.mark: mixColor(flatCard(), goodColor(), 0.22)
@@ -2142,8 +2103,6 @@ proc replyRow(cr: CRow; at: int) =
       if own: pill("OP", accentColor())
       if r.newSince > 0 and it.id > r.newSince: pill("New", goodColor())
       if link(ageKept(it.id, it.time)): openItem(it.id)
-      if cr.folded and cr.hiddenReplies > 0:
-        label("· " & plural(cr.hiddenReplies, "reply", "replies"), 0.85, color = secondaryText())
       spring()
       if not it.deleted and it.by.len > 0 and not InBrowser:
         # (the member's vote, where it is seen: an arrow in the accent once given)
@@ -2160,43 +2119,14 @@ proc replyRow(cr: CRow; at: int) =
         menuRow = it.id
         openPopupMenu("reply", ui.lastRect.x, ui.lastRect.y + ui.lastRect.h)
     if not cr.folded: body(it.id)
-  template bubble: untyped =
-    beginSurfaceCard(pad = 10, corner = 16.0, tint = face, key = "reply")
-    inner()
-    endSurfaceCard()
-  # (a mouse's right click with no words chosen is the reply's, not its text's: the text's menu
-  # would have nothing to copy)
-  let click = ui.rpressed and not finger() and htmlSelection().len == 0
-  if click: ui.rpressed = false
-  withId(cr.id):
-    if d > 0:
-      row([d * step, -1]):
-        space(0)
-        col: bubble()
-    else: bubble()
-    space(dp(10))
-  # the lines: those that pass by to a reply further down, and this reply's own, into its bubble
-  let y1 = layoutY()
-  if click: ui.rpressed = true
-  # a reply held (a finger kept on it, a right click): its menu, where the pointer is -- unless its
-  # text took the hold, for a word
-  if not it.deleted and takeHold(rect(x0 + d * dp(step), y0, layoutWidth() - d * dp(step), y1 - y0 - dp(10))):
+  let hit = threadRow(cr.key, cr.depth, cr.lines, replies = cr.replies, folded = cr.folded, tint = face): inner()
+  if hit.fold: toggleFold(it.id)
+  # held (a finger kept on it, a right click), no word of its text taking that: its menu
+  if hit.held and not it.deleted:
     menuRow = it.id
     openPopupMenu("reply", ui.mx, ui.my)
-  let ink = mixColor(ui.theme.window, ui.theme.text, 0.2)
-  let w = max(1, dp(2))
-  for L in 1 .. d:
-    let x = x0 + dp((L - 1) * step + step div 2)
-    let goesOn = (cr.more and (1'u32 shl L)) != 0
-    if L < d or cr.depth > d:
-      if goesOn: fill(rect(x, y0, w, y1 - y0), ink)
-    else:
-      let my = y0 + dp(24)
-      fill(rect(x, y0, w, (if goesOn: y1 - y0 else: my - y0)), ink)
-      fill(rect(x, my, x0 + dp(d * step) - x, w), ink)
-      disc(float(x0 + dp(d * step)), float(my) + w / 2, float(dp(3)), ink)
   if r.matches.len > 0 and r.needle.len > 0 and r.matches[r.matchSel] == at:
-    fill(rect(x0 + dp(d * step) - dp(5), y0 + dp(8), dp(3), y1 - y0 - dp(20)), accentColor())
+    fill(rect(hit.r.x - dp(5), hit.r.y + dp(8), dp(3), hit.r.h - dp(16)), accentColor())
 
 proc replyMenu() =
   ## The menu of the reply whose "More" was pressed.
@@ -2322,7 +2252,6 @@ proc readerPage(compact: bool) =
   if r.has and r.rowsAt != version: rebuildRows()
   readerBar(compact)
   let barY = layoutY()              # (where what scrolls comes into view: the reading line's place)
-  belowBar()
   template rows: untyped =
     let n = r.rows.len
     let count = if r.has: n + 2 else: 0
@@ -2394,7 +2323,7 @@ proc profilePage() =
     if not p.has:
       skeletonRows(4, lines = 2, picture = false)
     elif not p.page.found:
-      emptyState(nfUser, "No profile for " & p.name, h = 200, detail = p.page.error)
+      emptyState(nfUser, "No profile for " & p.name, h = dp(200), detail = p.page.error)
       row:
         if button("Edit username"):
           sText = "@" & p.name
@@ -2858,7 +2787,6 @@ proc articlePage() =
                         style(bold = true)), bold = true)
         label(domainOf(url), 0.8, color = hereMuted())
       if toolButton(nfExternalLink, "Open the page", size = 1.2): openLink(url)
-  belowBar()
   scrollPage("article", 720, -1, 40):
     if not art.has: skeletonRows(6, lines = 3, picture = false)
     elif not art.a.ok:
