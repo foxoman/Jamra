@@ -951,7 +951,7 @@ proc accountButton() =
   if InBrowser: space(0)             # (no account in a web page: see `InBrowser`)
   elif signBusy: spinner(dp(20))
   elif session.signedIn:
-    if avatar(session.user, 26):
+    if avatar(session.user, dp(26)):
       accountFrom = ui.lastRect
       accountOpen = true
     tooltip("Signed in as " & session.user)
@@ -2100,7 +2100,7 @@ proc replyRow(cr: CRow; at: int) =
     row:
       if it.deleted or it.by.len == 0: label("[deleted]", color = secondaryText())
       else:
-        if avatar(it.by, 22): openUser(it.by)
+        if avatar(it.by, dp(22)): openUser(it.by)
         if link(it.by): openUser(it.by)
       if own: pill("OP", accentColor())
       if r.newSince > 0 and it.id > r.newSince: pill("New", goodColor())
