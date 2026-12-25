@@ -31,7 +31,7 @@ jobs:
       - uses: actions/checkout@v5
         with: { path: jamra }
       - uses: ./jamra/.github/actions/setup
-        with: { retroui: "${{ env.RETROUI_REF }}", token: "${{ secrets.GITHUB_TOKEN }}" }
+        with: { retroui: "${{ env.RETROUI_REF }}" }
       - name: Tests
         working-directory: jamra
         run: |
@@ -66,7 +66,6 @@ jobs:
       - uses: ./jamra/.github/actions/setup
         with:
           retroui: ${{ env.RETROUI_REF }}
-          token: ${{ secrets.GITHUB_TOKEN }}
           tools: retrokit
           zig: ${{ matrix.arch == 'arm64' }}
       - name: The program and its packages
@@ -99,7 +98,7 @@ jobs:
       - uses: actions/checkout@v5
         with: { path: jamra }
       - uses: ./jamra/.github/actions/setup
-        with: { retroui: "${{ env.RETROUI_REF }}", token: "${{ secrets.GITHUB_TOKEN }}", zig: "true" }
+        with: { retroui: "${{ env.RETROUI_REF }}", zig: "true" }
       - name: Jamra.exe
         working-directory: jamra
         run: |
@@ -117,7 +116,7 @@ jobs:
       - uses: actions/checkout@v5
         with: { path: jamra }
       - uses: ./jamra/.github/actions/setup
-        with: { retroui: "${{ env.RETROUI_REF }}", token: "${{ secrets.GITHUB_TOKEN }}", tools: retrokit }
+        with: { retroui: "${{ env.RETROUI_REF }}", tools: retrokit }
       - name: Jamra.app
         working-directory: jamra
         run: |
@@ -138,7 +137,7 @@ jobs:
       - uses: actions/checkout@v5
         with: { path: jamra }
       - uses: ./jamra/.github/actions/setup
-        with: { retroui: "${{ env.RETROUI_REF }}", token: "${{ secrets.GITHUB_TOKEN }}", tools: retroios }
+        with: { retroui: "${{ env.RETROUI_REF }}", tools: retroios }
       - name: Jamra.ipa, and the Simulator's app
         working-directory: jamra
         run: |
@@ -167,7 +166,7 @@ jobs:
       - uses: actions/checkout@v5
         with: { path: jamra }
       - uses: ./jamra/.github/actions/setup
-        with: { retroui: "${{ env.RETROUI_REF }}", token: "${{ secrets.GITHUB_TOKEN }}", tools: retroapk }
+        with: { retroui: "${{ env.RETROUI_REF }}", tools: retroapk }
       - run: sudo apt-get update && sudo apt-get install -y clang lld
       # (signed with your own key when the repository has the two secrets -- an update installs
       # over the app only when it is signed with the same key --; else with a key made for this run)
@@ -222,7 +221,7 @@ jobs:
       - uses: actions/checkout@v5
         with: { path: jamra }
       - uses: ./jamra/.github/actions/setup
-        with: { retroui: "${{ env.RETROUI_REF }}", token: "${{ secrets.GITHUB_TOKEN }}", zig: "true" }
+        with: { retroui: "${{ env.RETROUI_REF }}", zig: "true" }
       - name: The program
         working-directory: jamra
         run: sh tools/bsd.sh ${{ matrix.system }}
@@ -238,7 +237,7 @@ jobs:
       - uses: actions/checkout@v5
         with: { path: jamra }
       - uses: ./jamra/.github/actions/setup
-        with: { retroui: "${{ env.RETROUI_REF }}", token: "${{ secrets.GITHUB_TOKEN }}", tools: retroweb }
+        with: { retroui: "${{ env.RETROUI_REF }}", tools: retroweb }
       - run: sudo apt-get update && sudo apt-get install -y clang lld
       - name: The page
         working-directory: jamra

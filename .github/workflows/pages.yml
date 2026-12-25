@@ -21,22 +21,37 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
+  ready:
+    # (off until it is turned on in the repository's settings: then there is nowhere to put the
+    # page, and the run says so and stops there -- not a failure, the code has none)
+    name: is GitHub Pages on
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    outputs:
+      pages: ${{ steps.ask.outputs.pages }}
     steps:
-      - name: GitHub Pages is on
+      - id: ask
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh api "repos/${{ github.repository }}/pages" > /dev/null 2>&1; then
-            echo "::error::GitHub Pages is not turned on for this repository. Once: Settings > Pages > Build and deployment > Source: GitHub Actions. Then run this workflow again (Actions > pages > Run workflow)."
-            exit 1
+          if gh api "repos/${{ github.repository }}/pages" > /dev/null 2> why.txt; then
+            echo "pages=yes" >> "$GITHUB_OUTPUT"
+          elif grep -q "HTTP 404" why.txt; then
+            echo "pages=no" >> "$GITHUB_OUTPUT"
+            echo "::warning::The web page is NOT published: GitHub Pages is not turned on. Once: Settings > Pages > Build and deployment > Source: GitHub Actions. Then Actions > pages > Run workflow."
+          else
+            cat why.txt; exit 1
           fi
+
+  build:
+    needs: ready
+    if: needs.ready.outputs.pages == 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
       - uses: actions/checkout@v5
         with: { path: jamra }
       - uses: ./jamra/.github/actions/setup
-        with: { retroui: "${{ env.RETROUI_REF }}", token: "${{ secrets.GITHUB_TOKEN }}", tools: retroweb }
+        with: { retroui: "${{ env.RETROUI_REF }}", tools: retroweb }
       - run: sudo apt-get update && sudo apt-get install -y clang lld
       - name: The page
         working-directory: jamra

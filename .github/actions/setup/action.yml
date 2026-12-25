@@ -1,22 +1,17 @@
-# What every build of Jamra needs: Retro Nim UI's sources beside Jamra's (../retroui), Nim, and
-# the kit's tools asked for, on the PATH. Jamra itself is checked out into `jamra` before this.
+# What every build of Jamra needs: Retro Nim UI's sources beside Jamra's (../retroui), Nim
+# (its version is in nim.sh), and the kit's tools asked for, on the PATH. Jamra itself is checked
+# out into `jamra` before this.
 name: Jamra's build tools
 inputs:
   retroui:
     description: the Retro Nim UI release (a tag)
     required: true
-  nim:
-    description: Nim's version
-    default: "2.4.4"
   tools:
     description: the kit's tools to build, by their names with spaces between (retrokit retroapk retroweb retroios)
     default: ""
   zig:
     description: "'true': zig 0.15, for the builds made for another system"
     default: "false"
-  token:
-    description: the workflow's token (for Nim's download)
-    required: true
 runs:
   using: composite
   steps:
@@ -25,17 +20,11 @@ runs:
         repository: foxoman/retroui
         ref: ${{ inputs.retroui }}
         path: retroui
-    - uses: jiro4989/setup-nim-action@v2
-      id: nim
-      continue-on-error: true      # (a download cut off: tried once more below)
-      with:
-        nim-version: ${{ inputs.nim }}
-        repo-token: ${{ inputs.token }}
-    - uses: jiro4989/setup-nim-action@v2
-      if: steps.nim.outcome == 'failure'
-      with:
-        nim-version: ${{ inputs.nim }}
-        repo-token: ${{ inputs.token }}
+    - name: Nim
+      shell: bash
+      run: |
+        bash jamra/.github/actions/setup/nim.sh "$GITHUB_WORKSPACE/nim"
+        echo "$GITHUB_WORKSPACE/nim/bin" >> "$GITHUB_PATH"
     - name: zig 0.15
       if: inputs.zig == 'true'
       shell: bash

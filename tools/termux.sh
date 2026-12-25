@@ -2,9 +2,10 @@
 # Jamra for Termux (aarch64): a program run from Termux's shell, its window on Termux:X11, and
 # its package build/termux/jamra-termux_VERSION_aarch64.deb (pkg install ./jamra-termux_..._aarch64.deb).
 #
-# Built from Linux or macOS with clang + lld and the Android sysroot retroapk carries (unpacked
-# into ~/.retro/android-sysroot the first time retroapk builds an APK; RETRO_SYSROOT_DIR names
-# another). In Termux itself none of this is needed:
+# Built from Linux or macOS with clang + lld and the Android sysroot retroapk carries: the one it
+# unpacked into ~/.retro/android-sysroot, else the kit's own archive of it, unpacked here (retroapk
+# builds with the NDK where there is one, as on GitHub's machines, and then unpacks nothing);
+# RETRO_SYSROOT_DIR names another. In Termux itself none of this is needed:
 #   pkg install x11-repo && pkg install termux-x11-nightly libx11 nim clang
 #   nim c -d:release -o:$PREFIX/bin/jamra src/jamra.nim
 set -e
@@ -12,8 +13,15 @@ here="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$here"
 v="$(sh tools/version.sh)"
 sys="${RETRO_SYSROOT_DIR:-$(ls -d "$HOME"/.retro/android-sysroot/api24-* 2>/dev/null | head -n 1)}"
+packed="$here/../retroui/tools/android/sysroot.tar.gz"
+if [ -z "$sys" ] && [ -f "$packed" ]; then
+  sys="$here/build/termux/sysroot"
+  rm -rf "$sys"
+  mkdir -p "$sys"
+  tar xzf "$packed" -C "$sys"
+fi
 [ -f "$sys/usr/lib/aarch64-linux-android/24/crtbegin_dynamic.o" ] || {
-  echo "termux.sh: no Android sysroot (build an APK once with retroapk, or set RETRO_SYSROOT_DIR)"; exit 1; }
+  echo "termux.sh: no Android sysroot (clone retroui beside this folder, or set RETRO_SYSROOT_DIR)"; exit 1; }
 lib="$sys/usr/lib/aarch64-linux-android/24"
 rt="$sys/usr/lib/aarch64-linux-android/libclang_rt.builtins-aarch64-android.a"
 prefix=/data/data/com.termux/files/usr
