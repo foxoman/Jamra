@@ -180,9 +180,9 @@ var
   actJob: Job[string]          # (a reply, a vote or a story on its way)
   actKind = 0                  # (1 a reply, 2 a vote, 3 a story)
   webTitle = ""
-  webCard: tuple[open: bool, url, site: string, drag, relFrom, relAt: int]   # (a web page: a card over the page)
+  webCard: tuple[open: bool, url, site: string]   # (a web page: a card over the page)
+  webShutAt = -1           # (the frame the card was put away in: its Back is not the page's too)
   webLogged = ""
-  backLaterWeb = false
   webDark = -1
   webFrames = 0
   reportOpen = false
@@ -717,15 +717,16 @@ proc pushNow(e: Entry) =
 proc openItem(id: int) = push(Entry(kind: dkThread, id: id))
 proc openUser(name: string) = push(Entry(kind: dkProfile, user: name))
 
-proc closeWeb() =
-  ## The web page's card put away: the page it was over is as it was left.
-  if not webCard.open: return
-  crumb("web: closing")
+proc webShut() =
+  ## The web page let go of, its card put away: the page it was over is as it was left.
   webCard.open = false
-  webCard.drag = 0
+  webShutAt = ui.frameNo
   webClose("article")
   crumb("web: closed")
   ui.redraw = true
+
+proc closeWeb() =
+  if webCard.open: webShut()
 
 proc goBack(): bool =
   ## The page before, in the detail pane: false when there was none.
@@ -784,7 +785,7 @@ proc openLink(url: string) =
       if openUrl(safe): say("Opened outside Jamra: " & domainOf(safe)) else: copyText(safe, "Link")
     elif (prefs().openLinks == 0 or domainOf(safe) == "news.ycombinator.com") and webHere():
       webTitle = ""
-      webCard = (true, safe, domainOf(safe), 0, 0, 0)       # (over the page it was opened from, which stays as it is)
+      webCard = (true, safe, domainOf(safe))       # (over the page it was opened from, which stays as it is)
       ui.redraw = true
     elif not openUrl(safe): copyText(safe, "Link")
 
@@ -1512,6 +1513,7 @@ proc storyList(d: Dest; showTools: bool; wide = false) =
                       trailing = (if st.isSaved(it.id): "Unsave" else: "Save"),
                       leading = (if st.isHidden(it.id): "Restore" else: "Hide"),
                       menu = storyActions(it), label = it.title, unread = not st.isRead(it.id),
+                      unreadLine = (if prefs().compactRows: 0 else: 1),       # (beside the headline)
                       trailColor = accentColor(), leadColor = mixColor(ui.theme.window, ui.theme.text, 0.62)):
       storyRow(it)
     if hit.clicked: opened = k
@@ -2660,54 +2662,16 @@ proc keysPage() =
 
 # ---- an article, in Jamra ---------------------------------------------------------------------------
 
-proc drawWebCard(area: Rect; t: float) =
-  ## A web page as a card that comes up from the foot of the page it was opened from, which
-  ## stays behind it, dimmed: its bar -- a grip, the page's title and site, reader mode, the
-  ## browser, close -- dragged down puts it away (the page itself takes its own scrolling), as
-  ## Back and a tap on what shows above it do.
+proc webPage() =
+  ## A web page in the kit's card (`paneSheet`), which comes up from the foot of the page it was
+  ## opened from: its bar -- the page's title and site, reader mode, the browser, close --, then the
+  ## page, from side to side of the card. Drawn down by its top, a tap above it, Esc and Back put it
+  ## away; Back goes to the page before in it first.
   let url {.cursor.} = webCard.url
-  let gap = dp(if onePane(): 40 else: 28)          # (what shows of the page behind, above the card)
-  let tall = max(dp(160), area.h - gap)
-  # let go before it was far enough: back up, eased
-  var drag = webCard.drag
-  if webCard.relAt > 0:
-    let k = clamp(float(ui.now - webCard.relAt) / 180.0, 0.0, 1.0)
-    drag = int(float(webCard.relFrom) * (1 - k) * (1 - k))
-    if k >= 1: webCard.relAt = 0
-    ui.redraw = true
-  let e = 1 - (1 - t) * (1 - t) * (1 - t)
-  let y = area.y + gap + int(float(tall) * (1 - e)) + drag
-  let card = rect(area.x, y, area.w, tall + dp(24))
-  fill(area, withAlpha(color(0, 0, 0), int(110.0 * e * (1 - clamp(drag / max(1, tall), 0.0, 1.0)))))
-  if webCard.open and interact(idOf("webabove"), rect(area.x, area.y, area.w, max(0, y - area.y)), focusable = false).clicked:
-    backLater()
-  pushClip(area)                                   # (its foot stays in the page's room: square there)
-  let solidSheet = glassSolid
-  glassSolid = true                                # (a web page under it: no glass to see through)
-  sheetFace(card)                                  # (the kit's sheet, as the look draws it)
-  glassSolid = solidSheet
-  # the bar: held and drawn down
-  let barH = dp(62)
-  let grab = interact(idOf("webgrip"), rect(card.x, card.y, max(dp(80), card.w - dp(150)), barH), focusable = false,
-                      drags = true)
-  accessNode(arButton, "Drag down to close the page")
-  if grab.dragging:
-    webCard.drag = max(0, grab.y - grab.startY)
-    webCard.relAt = 0
-    ui.redraw = true
-  elif webCard.drag > 0:
-    if webCard.drag > min(dp(160), tall div 4):
-      haptic(hTap)
-      backLaterWeb = true
-    else:
-      webCard.relFrom = webCard.drag
-      webCard.relAt = max(1, ui.now)
-    webCard.drag = 0
-  let live = grab.hover or grab.dragging
-  roundRect(rect(card.x + card.w div 2 - dp(20), card.y + dp(7), dp(40), dp(4)), float(dp(2)),
-            (if live: accentColor() else: mixColor(ui.theme.window, ui.theme.text, 0.28)))
-  popClip()
-  pushFrame(rect(card.x + dp(12), card.y + dp(16), card.w - dp(24), dp(52)))
+  if backFirst(webCanGoBack("article")):
+    crumb("web: back")
+    discard webGoBack("article")
+  var shut = false
   row([-1, 0, 0, 0]):
     col:
       if webTitle.len > 0: label(webTitle, bold = true, literal = true)
@@ -2718,13 +2682,12 @@ proc drawWebCard(area: Rect; t: float) =
       closeWeb()
       openArticle(u)
     if toolButton(nfExternalLink, "Open in the browser", size = 1.2): discard openUrl(url)
-    if toolButton(nfTimes, "Close the page (Esc)", size = 1.2): backLaterWeb = true
-  discard popFrame()
-  # the page: from side to side of the card, under its bar
-  let pageY = card.y + dp(70)
-  pushFrame(rect(card.x + 1, pageY, card.w - 2, max(dp(40), area.y + area.h - pageY)))
+    if toolButton(nfTimes, "Close the page (Esc)", size = 1.2): shut = true
+  let pane = clipRect()
+  let pageY = layoutY()
+  pushFrame(rect(pane.x + 1, pageY, pane.w - 2, max(dp(40), pane.y + pane.h - pageY)))
   busyBar(webBusy and webCard.open, name = "Loading")
-  if webCard.open and t > 0.985:
+  if webCard.open and paneSheetAt() >= 1:
     # (the page itself once the card is up: a system's view moved every frame of the way would
     # trail the card)
     if webLogged != url:
@@ -2753,20 +2716,17 @@ proc drawWebCard(area: Rect; t: float) =
   elif webCard.open:
     skeletonRows(5, lines = 3, picture = false)
   discard popFrame()
-  if backLaterWeb:
-    backLaterWeb = false
-    closeWeb()
+  if shut: closeWeb()
 
 template underCard(body: untyped) =
   ## A page of the window with the web page's card over it while one is open: the page then
   ## drawn as it is, taking no input.
-  let (ucX, _) = layoutOrigin()
-  let ucArea = rect(ucX, layoutY(), layoutWidth(), remainingH())
-  let ucT = animated((if webCard.open: 1.0 else: 0.0), 260, "webcard")
-  if ucT > 0.001:
-    inert: body
-    drawWebCard(ucArea, ucT)
-  else: body
+  let ucOpen = webCard.open
+  paneSheet(webCard.open, "web"):
+    body
+  do:
+    webPage()
+  if ucOpen and not webCard.open and webShutAt != ui.frameNo: webShut()     # (closed by the card itself)
 
 proc articlePage() =
   ## Reader mode: the article's text in the reading type, nothing of its page run.
@@ -2816,7 +2776,7 @@ proc detailPage(compact: bool) =
   of dkProfile: profilePage()
   of dkSettings: settingsPage()
   of dkKeys: keysPage()
-  of dkWeb: discard                  # (a web page is a card over the page now: `drawWebCard`)
+  of dkWeb: discard                  # (a web page is a card over the page now: `webPage`)
   of dkArticle: articlePage()
   of dkNone:
     # the reading desk: an unread story of the list, to start from
@@ -2874,7 +2834,7 @@ proc keys() =
       if reader.matches.len > 0: readInContext(reader.rows[reader.matches[reader.matchSel]].id)
     elif hotkeyPressed("Shift+Enter"): showMatch(-1)
     elif hotkeyPressed("Enter"): showMatch(1)
-  if keyHit(KeyEsc) or backPressed():
+  if (keyHit(KeyEsc) or backPressed()) and webShutAt != ui.frameNo:
     if current().kind == dkThread and reader.findOpen:
       reader.findOpen = false
       reader.find = ""

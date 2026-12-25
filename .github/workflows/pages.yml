@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 env:
-  RETROUI_REF: v0.99.48
+  RETROUI_REF: v0.99.50
 
 permissions:
   contents: read
