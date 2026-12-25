@@ -13,14 +13,18 @@ for Windows, macOS, Linux and Android.
 It is a rebuild, in Nim, of [Ember](https://github.com/FerroUI/Ember), FerroUI's Hacker News reader
 (see [NOTICE.md](NOTICE.md)).
 
-![Jamra on a desktop](docs/jamra-desktop.png)
+![Jamra on an Android tablet, in the Windows 11 look](docs/jamra-tablet.jpg)
 
 | | |
 |---|---|
-| ![Dark](docs/jamra-desktop-dark.png) | ![Find in a discussion](docs/jamra-find.png) |
-| ![A profile](docs/jamra-profile.png) | ![Settings](docs/jamra-settings.png) |
+| ![On a desktop](docs/jamra-desktop.png) | ![Dark](docs/jamra-desktop-dark.png) |
+| ![Find in a discussion](docs/jamra-find.png) | ![A profile](docs/jamra-profile.png) |
 
-<img src="docs/jamra-phone-dark.png" width="260"> <img src="docs/jamra-phone-discussion.png" width="260">
+<img src="docs/jamra-phone-dark.png" width="260"> <img src="docs/jamra-phone-discussion.png" width="260"> <img src="docs/jamra-settings.png" width="300">
+
+Five looks, chosen in the settings: Harmony (above), and Glass, Gloss, Web and Windows 11:
+
+![The Glass, Gloss, Web and Windows 11 looks](docs/jamra-looks.png)
 
 ## What it does
 

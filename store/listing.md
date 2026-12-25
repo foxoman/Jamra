@@ -28,5 +28,6 @@ Open source (MIT). Not affiliated with Hacker News or Y Combinator.
 **Data safety form:** no data collected or shared by the developer; data is sent to Hacker News,
 Algolia and the sites the user opens, as described in the privacy policy.
 
-**Screenshots:** store/phone-*.png, store/tablet-*.png (made by `tools/shot.sh`; retake on a
-device before publishing).
+**Screenshots:** store/phone-*.png, store/tablet-*.png, four of each at Google Play's
+recommended shapes (1080x1920 and 2560x1440), on the invented data of `tests/fixtures`. Made by
+`tools/shot.sh` with `RETRO_SCALE`; retake on a device before publishing.
