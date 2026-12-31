@@ -124,7 +124,8 @@ With a clone of retroui beside this folder (`../retroui`) that clone is used.
 For each system, with retroui's tools (`retrokit`, `retroapk`, `retroweb`, `retroios`) on the PATH:
 
 ```sh
-sh tools/linux.sh            # build/linux/out: .deb, .rpm, .tar.gz with install.sh, PKGBUILD
+sh tools/linux.sh            # for this machine alone: .deb, .rpm, .tar.gz with install.sh, PKGBUILD
+sh tools/linux.sh x86_64     # to give away: the same and an AppImage, in build/linux-x86_64/out (zig 0.15)
 sh tools/linux.sh arm64      # the same for arm64, from any machine (zig 0.15)
 sh tools/windows.sh          # build/win-x86_64/Jamra.exe, from Linux or macOS (zig 0.15)
 sh tools/windows.sh arm64    # build/win-arm64/Jamra.exe (Windows on Arm)
@@ -137,6 +138,10 @@ sh tools/web.sh              # build/web: the page's folder, for any web server
 ```
 
 zig 0.15 is `pip install ziglang==0.15.2`. The version is written once, in `jamra.nimble`.
+
+The Linux files on the releases page run on any x86-64 or arm64 processor, with glibc 2.31 or newer
+(Ubuntu 20.04, Debian 11, Fedora 32 and later). The AppImage needs no installing:
+`chmod +x Jamra-*.AppImage`, then run it; where FUSE is missing, with `--appimage-extract-and-run`.
 
 GitHub builds all of them (`.github/workflows/build.yml`) when a version's tag is pushed and puts
 the files on that tag's release; `pages.yml` puts the web page on GitHub Pages when `main` is

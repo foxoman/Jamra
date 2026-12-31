@@ -1,5 +1,5 @@
 # Jamra built for every system it runs on:
-#   Linux      x86_64, arm64        .deb, .rpm, .tar.gz
+#   Linux      x86_64, arm64        .AppImage, .deb, .rpm, .tar.gz
 #   Windows    x86_64, arm64        .exe
 #   macOS      Apple silicon+Intel  .app (zip)
 #   iOS        device, Simulator    .ipa (signed ad hoc: sign it with your own Apple ID), .app (zip)
@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
 
 env:
-  RETROUI_REF: v0.99.50        # the Retro Nim UI release Jamra is built with
+  RETROUI_REF: v0.99.60        # the Retro Nim UI release Jamra is built with
 
 permissions:
   contents: read
@@ -53,6 +53,8 @@ jobs:
           exit $bad
 
   linux:
+    # (by zig for any x86-64 and glibc 2.31, never by this machine's own compiler: tools/linux.sh
+    # says why, and stops when the program asks for more)
     strategy:
       fail-fast: false
       matrix:
@@ -67,20 +69,22 @@ jobs:
         with:
           retroui: ${{ env.RETROUI_REF }}
           tools: retrokit
-          zig: ${{ matrix.arch == 'arm64' }}
+          zig: "true"
       - name: The program and its packages
         working-directory: jamra
-        run: sh tools/linux.sh ${{ matrix.arch == 'arm64' && 'arm64' || '' }}
+        run: sh tools/linux.sh ${{ matrix.arch }}
       - name: It starts, and rests when nothing happens
         if: matrix.arch == 'x86_64'
         working-directory: jamra
         run: |
           sudo apt-get update && sudo apt-get install -y xvfb
-          JAMRA_FIXTURES=$PWD/tests/fixtures JAMRA_DATABASE=/tmp/jamra.db RETRO_SMOKE=14 xvfb-run -a build/linux/jamra
+          JAMRA_FIXTURES=$PWD/tests/fixtures JAMRA_DATABASE=/tmp/jamra.db RETRO_SMOKE=14 \
+            xvfb-run -a env APPIMAGE_EXTRACT_AND_RUN=1 build/linux-x86_64/out/*.AppImage
       - uses: actions/upload-artifact@v6
         with:
           name: jamra-linux-${{ matrix.arch }}
           path: |
+            jamra/build/linux*/out/*.AppImage
             jamra/build/linux*/out/*.deb
             jamra/build/linux*/out/*.rpm
             jamra/build/linux*/out/*.tar.gz
