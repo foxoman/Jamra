@@ -1,6 +1,6 @@
 #!/bin/sh
 # Jamra's Linux packages, in build/linux-ARCH/out: .deb, .rpm, a .tar.gz with install.sh, a PKGBUILD.
-# Needs Nim and retrokit (retroui's tool, 0.99.62 or newer) on the PATH.
+# Needs Nim and retrokit (retroui's tool, 0.99.63 or newer) on the PATH.
 #   sh tools/linux.sh            for this machine, by its own compiler
 #   sh tools/linux.sh x86_64     to give away: any x86-64 processor, glibc 2.31 and later; an AppImage too
 #   sh tools/linux.sh arm64      the same for arm64
@@ -10,7 +10,6 @@
 set -e
 here="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$here"
-v="$(sh tools/version.sh)"
 case "${1:-native}" in
   native)
     out=build/linux
@@ -22,11 +21,7 @@ case "${1:-native}" in
   *) echo "linux.sh: native, x86_64 or arm64"; exit 1 ;;
 esac
 rm -rf "$out/out"
-retrokit linux "$app" $give --name:"Jamra" --version:"$v" --icon:assets/icon.png \
+retrokit linux "$app" $give --name:"Jamra" --version:"$(sh tools/version.sh)" --icon:assets/icon.png \
   --summary:"A Hacker News reader" --maintainer:"Sultan Al Isaiee <sultan@foxoman.net>" --license:MIT \
   --categories:"Network;News;" -o:"$out/out"
-# (the AppImage's name says its version, as the others' do)
-for f in "$out"/out/Jamra-*.AppImage; do
-  [ ! -f "$f" ] || mv "$f" "$out/out/Jamra-$v-${f##*/Jamra-}"
-done
 ls -l "$out/out"
